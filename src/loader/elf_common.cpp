@@ -1,0 +1,309 @@
+#include "loader/elf_common.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+using namespace BinaryNinja;
+
+namespace ps2psp::loader {
+
+namespace {
+
+std::vector<AddrRange> merge_ranges(std::vector<AddrRange> ranges, uint64_t clip_start, uint64_t clip_end) {
+  std::vector<AddrRange> clipped;
+  for (const auto& r : ranges) {
+    const uint64_t s = std::max(r.start, clip_start);
+    const uint64_t e = std::min(r.end, clip_end);
+    if (s < e) clipped.push_back({s, e});
+  }
+  std::sort(clipped.begin(), clipped.end(), [](const AddrRange& a, const AddrRange& b) { return a.start < b.start; });
+  std::vector<AddrRange> merged;
+  for (const auto& r : clipped) {
+    if (!merged.empty() && r.start <= merged.back().end) {
+      merged.back().end = std::max(merged.back().end, r.end);
+    } else {
+      merged.push_back(r);
+    }
+  }
+  return merged;
+}
+
+bool in_any_range(uint64_t addr, const std::vector<AddrRange>& ranges) {
+  for (const auto& r : ranges) {
+    if (addr >= r.start && addr < r.end) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+const Elf32Shdr* Elf32Image::find_section(const std::string& name) const {
+  for (const auto& s : shdrs) {
+    if (s.name == name) return &s;
+  }
+  return nullptr;
+}
+
+const Elf32Phdr* Elf32Image::find_phdr(uint32_t p_type) const {
+  for (const auto& p : phdrs) {
+    if (p.p_type == p_type) return &p;
+  }
+  return nullptr;
+}
+
+bool Elf32Image::file_off_to_vaddr(uint64_t file_off, uint64_t& out_vaddr) const {
+  for (const auto& p : phdrs) {
+    if (p.p_type != kPtLoad || p.p_filesz == 0) continue;
+    if (file_off >= p.p_offset && file_off < static_cast<uint64_t>(p.p_offset) + p.p_filesz) {
+      out_vaddr = static_cast<uint64_t>(p.p_vaddr) + (file_off - p.p_offset);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Elf32Image::vaddr_to_file_off(uint64_t vaddr, uint64_t& out_file_off) const {
+  for (const auto& p : phdrs) {
+    if (p.p_type != kPtLoad || p.p_filesz == 0) continue;
+    if (vaddr >= p.p_vaddr && vaddr < static_cast<uint64_t>(p.p_vaddr) + p.p_filesz) {
+      out_file_off = static_cast<uint64_t>(p.p_offset) + (vaddr - p.p_vaddr);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool parse_elf32_ehdr(BinaryView* raw, Elf32Ehdr& out) {
+  if (!raw || raw->GetLength() < 52) return false;
+  uint8_t h[52];
+  if (raw->Read(h, 0, 52) < 52) return false;
+  if (h[0] != 0x7Fu || h[1] != 'E' || h[2] != 'L' || h[3] != 'F') return false;
+  if (h[4] != 1u || h[5] != 1u) return false;  // ELFCLASS32, ELFDATA2LSB
+
+  out.e_type = rd_u16_le(h + 16);
+  out.e_machine = rd_u16_le(h + 18);
+  out.e_version = rd_u32_le(h + 20);
+  out.e_entry = rd_u32_le(h + 24);
+  out.e_phoff = rd_u32_le(h + 28);
+  out.e_shoff = rd_u32_le(h + 32);
+  out.e_flags = rd_u32_le(h + 36);
+  out.e_ehsize = rd_u16_le(h + 40);
+  out.e_phentsize = rd_u16_le(h + 42);
+  out.e_phnum = rd_u16_le(h + 44);
+  out.e_shentsize = rd_u16_le(h + 46);
+  out.e_shnum = rd_u16_le(h + 48);
+  out.e_shstrndx = rd_u16_le(h + 50);
+  return true;
+}
+
+bool parse_elf32(BinaryView* raw, Elf32Image& out, bool parse_syms) {
+  out = Elf32Image{};
+  if (!parse_elf32_ehdr(raw, out.ehdr)) return false;
+  const uint64_t file_len = raw->GetLength();
+
+  // Program headers
+  if (out.ehdr.e_phoff > 0 && out.ehdr.e_phnum > 0 && out.ehdr.e_phentsize >= 32) {
+    const uint64_t ph_bytes = static_cast<uint64_t>(out.ehdr.e_phnum) * out.ehdr.e_phentsize;
+    if (out.ehdr.e_phoff <= file_len && ph_bytes <= file_len - out.ehdr.e_phoff) {
+      DataBuffer buf = raw->ReadBuffer(out.ehdr.e_phoff, ph_bytes);
+      const auto* p = static_cast<const uint8_t*>(buf.GetData());
+      out.phdrs.reserve(out.ehdr.e_phnum);
+      for (uint16_t i = 0; i < out.ehdr.e_phnum; ++i) {
+        const uint8_t* e = p + static_cast<size_t>(i) * out.ehdr.e_phentsize;
+        Elf32Phdr ph;
+        ph.p_type = rd_u32_le(e + 0);
+        ph.p_offset = rd_u32_le(e + 4);
+        ph.p_vaddr = rd_u32_le(e + 8);
+        ph.p_paddr = rd_u32_le(e + 12);
+        ph.p_filesz = rd_u32_le(e + 16);
+        ph.p_memsz = rd_u32_le(e + 20);
+        ph.p_flags = rd_u32_le(e + 24);
+        ph.p_align = rd_u32_le(e + 28);
+        out.phdrs.push_back(ph);
+      }
+    }
+  }
+
+  // Section headers
+  if (out.ehdr.e_shoff > 0 && out.ehdr.e_shnum > 0 && out.ehdr.e_shentsize >= 40) {
+    const uint64_t sh_bytes = static_cast<uint64_t>(out.ehdr.e_shnum) * out.ehdr.e_shentsize;
+    if (out.ehdr.e_shoff <= file_len && sh_bytes <= file_len - out.ehdr.e_shoff) {
+      DataBuffer buf = raw->ReadBuffer(out.ehdr.e_shoff, sh_bytes);
+      const auto* p = static_cast<const uint8_t*>(buf.GetData());
+      out.shdrs.reserve(out.ehdr.e_shnum);
+      for (uint16_t i = 0; i < out.ehdr.e_shnum; ++i) {
+        const uint8_t* e = p + static_cast<size_t>(i) * out.ehdr.e_shentsize;
+        Elf32Shdr sh;
+        sh.sh_name = rd_u32_le(e + 0);
+        sh.sh_type = rd_u32_le(e + 4);
+        sh.sh_flags = rd_u32_le(e + 8);
+        sh.sh_addr = rd_u32_le(e + 12);
+        sh.sh_offset = rd_u32_le(e + 16);
+        sh.sh_size = rd_u32_le(e + 20);
+        sh.sh_link = rd_u32_le(e + 24);
+        sh.sh_info = rd_u32_le(e + 28);
+        sh.sh_addralign = rd_u32_le(e + 32);
+        sh.sh_entsize = rd_u32_le(e + 36);
+        out.shdrs.push_back(std::move(sh));
+      }
+
+      // Resolve section names from .shstrtab
+      if (out.ehdr.e_shstrndx < out.shdrs.size()) {
+        const auto& str_sh = out.shdrs[out.ehdr.e_shstrndx];
+        if (str_sh.sh_offset <= file_len && str_sh.sh_size <= file_len - str_sh.sh_offset && str_sh.sh_size > 0) {
+          DataBuffer sbuf = raw->ReadBuffer(str_sh.sh_offset, str_sh.sh_size);
+          const auto* sp = static_cast<const char*>(sbuf.GetData());
+          const size_t slen = sbuf.GetLength();
+          for (auto& sh : out.shdrs) {
+            if (sh.sh_name < slen) {
+              const size_t max_n = slen - sh.sh_name;
+              const char* start = sp + sh.sh_name;
+              const void* nul = std::memchr(start, '\0', max_n);
+              const size_t len = nul ? static_cast<size_t>(static_cast<const char*>(nul) - start) : max_n;
+              sh.name.assign(start, len);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Optional symbol table (.symtab)
+  if (parse_syms) {
+    for (const auto& sh : out.shdrs) {
+      if (sh.sh_type != kShtSymtab || sh.sh_entsize < 16 || sh.sh_size == 0) continue;
+      if (sh.sh_offset > file_len || sh.sh_size > file_len - sh.sh_offset) continue;
+      if (sh.sh_link >= out.shdrs.size()) continue;
+      const auto& str_sh = out.shdrs[sh.sh_link];
+      if (str_sh.sh_offset > file_len || str_sh.sh_size > file_len - str_sh.sh_offset) continue;
+
+      DataBuffer sym_buf = raw->ReadBuffer(sh.sh_offset, sh.sh_size);
+      DataBuffer str_buf = raw->ReadBuffer(str_sh.sh_offset, str_sh.sh_size);
+      const auto* symp = static_cast<const uint8_t*>(sym_buf.GetData());
+      const auto* strp = static_cast<const char*>(str_buf.GetData());
+      const size_t str_len = str_buf.GetLength();
+      const size_t nsyms = sym_buf.GetLength() / sh.sh_entsize;
+      out.syms.reserve(out.syms.size() + nsyms);
+      for (size_t i = 0; i < nsyms; ++i) {
+        const uint8_t* e = symp + i * sh.sh_entsize;
+        const uint32_t name_off = rd_u32_le(e + 0);
+        Elf32Sym sym;
+        sym.st_value = rd_u32_le(e + 4);
+        sym.st_size = rd_u32_le(e + 8);
+        sym.st_info = e[12];
+        sym.st_other = e[13];
+        sym.st_shndx = rd_u16_le(e + 14);
+        if (name_off < str_len) {
+          const size_t max_n = str_len - name_off;
+          const char* st = strp + name_off;
+          const void* nul = std::memchr(st, '\0', max_n);
+          sym.name.assign(st, nul ? static_cast<size_t>(static_cast<const char*>(nul) - st) : max_n);
+        }
+        out.syms.push_back(std::move(sym));
+      }
+    }
+  }
+
+  return true;
+}
+
+uint32_t elf_pf_to_bn_flags(uint32_t pf) {
+  uint32_t f = 0;
+  if (pf & kPfR) f |= SegmentReadable;
+  if (pf & kPfW) f |= SegmentWritable;
+  if (pf & kPfX) f |= SegmentExecutable;
+  if (pf & kPfX) f |= SegmentContainsCode;
+  if ((pf & kPfW) || !(pf & kPfX)) f |= SegmentContainsData;
+  return f;
+}
+
+void map_pt_load_splitting_ro(BinaryView* view, const Elf32Phdr& ph, uint64_t vaddr_base,
+                              const std::vector<AddrRange>& ro_ranges, const std::string& region_prefix,
+                              const std::vector<uint8_t>* relocated_data) {
+  if (!view || ph.p_memsz == 0) return;
+
+  const uint64_t seg_start = vaddr_base;
+  const uint64_t file_end = seg_start + ph.p_filesz;
+  const uint64_t seg_end = seg_start + ph.p_memsz;
+  const uint32_t full_flags = elf_pf_to_bn_flags(ph.p_flags);
+  const uint32_t ro_flags = SegmentReadable | SegmentContainsData;
+
+  auto emit_backed_slice = [&](uint64_t s, uint64_t e, uint32_t flags, size_t idx) {
+    if (e <= s) return;
+    const uint64_t len = e - s;
+    const uint64_t rel_off = s - seg_start;
+    if (relocated_data) {
+      if (rel_off + len > relocated_data->size()) return;
+      DataBuffer db(relocated_data->data() + rel_off, static_cast<size_t>(len));
+      view->GetMemoryMap()->AddDataMemoryRegion(region_prefix + "_" + std::to_string(idx), s, db, flags);
+    } else {
+      view->AddAutoSegment(s, len, ph.p_offset + rel_off, len, flags);
+    }
+  };
+
+  // Split file-backed portion around read-only ranges so .rodata jump tables are NEVER marked writable!
+  if (ph.p_filesz > 0) {
+    const auto merged_ro = merge_ranges(ro_ranges, seg_start, file_end);
+    uint64_t cur = seg_start;
+    size_t idx = 0;
+    for (const auto& ro : merged_ro) {
+      if (ro.start > cur) {
+        emit_backed_slice(cur, ro.start, full_flags, idx++);
+      }
+      emit_backed_slice(ro.start, ro.end, ro_flags, idx++);
+      cur = ro.end;
+    }
+    if (cur < file_end) {
+      emit_backed_slice(cur, file_end, full_flags, idx++);
+    }
+  }
+
+  // BSS / unbacked tail (p_memsz > p_filesz)
+  if (seg_end > file_end) {
+    const uint64_t bss_len = seg_end - file_end;
+    const uint32_t bss_flags = SegmentReadable | SegmentWritable | SegmentContainsData;
+    if (relocated_data) {
+      view->GetMemoryMap()->AddUnbackedMemoryRegion(region_prefix + "_bss", file_end, bss_len, bss_flags, 0);
+    } else {
+      view->AddAutoSegment(file_end, bss_len, 0, 0, bss_flags);
+    }
+  }
+}
+
+void add_unbacked_region_if_free(BinaryView* view, const std::string& sec_name, uint64_t start, uint64_t length,
+                                 uint32_t seg_flags, BNSectionSemantics semantics) {
+  if (!view || length == 0) return;
+  for (const auto& seg : view->GetSegments()) {
+    if (start < seg->GetEnd() && (start + length) > seg->GetStart()) {
+      return;  // Overlaps existing mapped segment; skip cleanly.
+    }
+  }
+  view->AddAutoSegment(start, length, 0, 0, seg_flags);
+  if (!sec_name.empty()) {
+    view->AddAutoSection(sec_name, start, length, semantics);
+  }
+}
+
+void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf, uint64_t rebase,
+                        const std::vector<AddrRange>& non_code_ranges) {
+  if (!view) return;
+  for (const auto& sym : elf.syms) {
+    if (sym.name.empty() || sym.st_shndx == 0 || sym.st_shndx >= 0xFF00u) continue;
+    const uint8_t t = sym.type();
+    if (t != 1 /* STT_OBJECT */ && t != 2 /* STT_FUNC */ && t != 0 /* STT_NOTYPE */) continue;
+    // Skip compiler local labels like $L123 or .L123
+    if (sym.name[0] == '$' || (sym.name.size() >= 2 && sym.name[0] == '.' && sym.name[1] == 'L')) continue;
+
+    const uint64_t addr = static_cast<uint64_t>(sym.st_value) + rebase;
+    if (!view->IsValidOffset(addr)) continue;
+
+    if (t == 2 /* STT_FUNC */ && !in_any_range(addr, non_code_ranges) && view->IsOffsetExecutable(addr)) {
+      view->DefineAutoSymbol(new Symbol(FunctionSymbol, sym.name, addr));
+      if (plat) view->AddFunctionForAnalysis(plat, addr);
+    } else {
+      view->DefineAutoSymbol(new Symbol(DataSymbol, sym.name, addr));
+    }
+  }
+}
+
+}  // namespace ps2psp::loader

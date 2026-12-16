@@ -1,6 +1,11 @@
 #include "abi/ps2_cc.hpp"
 #include "abi/psp_cc.hpp"
 #include "binaryninjaapi.h"
+#include "loader/elf_recognizer.hpp"
+#include "loader/ps2_ee_view.hpp"
+#include "loader/ps2_iop_view.hpp"
+#include "loader/ps2_vu_view.hpp"
+#include "loader/psp_view.hpp"
 #include "mips/mips_arch.hpp"
 #include "platform/ps2_ee.hpp"
 #include "platform/ps2_iop.hpp"
@@ -31,7 +36,7 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   Architecture::Register(psp);
   Architecture::Register(vu);
 
-  // 2. Register calling conventions on architectures
+  // 2. Register calling conventions
   ps2psp::abi::register_ps2_calling_conventions(ee, iop, vu);
   ps2psp::abi::register_psp_calling_conventions(psp);
 
@@ -44,6 +49,13 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   if (ee_plat && vu0_plat && vu1_plat) {
     ee_plat->AddRelatedPlatform(vu, vu1_plat);
   }
+
+  // 4. Register native C++ BinaryViewTypes + ELF fallback recognizers
+  ps2psp::loader::register_ps2_ee_view();
+  ps2psp::loader::register_ps2_iop_view();
+  ps2psp::loader::register_ps2_vu_view();
+  ps2psp::loader::register_psp_view();
+  ps2psp::loader::register_elf_recognizers();
 
   return true;
 }
