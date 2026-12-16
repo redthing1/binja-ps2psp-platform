@@ -221,7 +221,8 @@ class PspSyscallConvention final : public CallingConvention {
   std::vector<uint32_t> GetCallerSavedRegisters() override {
     std::vector<uint32_t> r = {
         REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3,
-        REG_T0, REG_T1, REG_T2, REG_T3, REG_SYSCALL_NUM,
+        REG_T0, REG_T1, REG_T2, REG_T3, REG_T4, REG_T5, REG_T6, REG_T7,
+        REG_T8, REG_T9, REG_LO, REG_HI, REG_SYSCALL_NUM,
     };
     for (uint32_t f = 0; f < 20; ++f) r.push_back(fpr_reg(f));
     return r;

@@ -60,11 +60,18 @@ std::pair<Ref<Type>, std::string> parse_c_type(
     return {Type::PointerType(4, Type::VoidType()), pname};
   }
 
-  // Tokenize into words and `*` stars
+  // Tokenize into words, `*` stars, and `[...]` array suffixes (which decay to pointers in C params)
+  size_t array_depth = 0;
   std::vector<std::string> toks;
   for (size_t i = 0; i < s.size();) {
     if (std::isspace(static_cast<unsigned char>(s[i]))) {
       ++i;
+      continue;
+    }
+    if (s[i] == '[') {
+      size_t end = s.find(']', i + 1);
+      ++array_depth;
+      i = (end == std::string::npos) ? s.size() : (end + 1);
       continue;
     }
     if (s[i] == '*') {
@@ -91,23 +98,26 @@ std::pair<Ref<Type>, std::string> parse_c_type(
     }
   }
 
-  size_t ptr_depth = 0;
+  size_t ptr_depth = array_depth;
   bool is_const = false;
   bool is_unsigned = false;
   bool is_signed = false;
+  bool is_short = false;
   int long_count = 0;
   std::vector<std::string> base_toks;
   for (const auto& tk : toks) {
     if (tk == "*") {
       ++ptr_depth;
     } else if (tk == "const") {
-      if (ptr_depth == 0) is_const = true;
+      if (ptr_depth == array_depth) is_const = true;
     } else if (tk == "volatile" || tk == "struct" || tk == "union" || tk == "enum") {
       continue;
     } else if (tk == "unsigned") {
       is_unsigned = true;
     } else if (tk == "signed") {
       is_signed = true;
+    } else if (tk == "short") {
+      is_short = true;
     } else if (tk == "long") {
       ++long_count;
     } else {
@@ -124,10 +134,9 @@ std::pair<Ref<Type>, std::string> parse_c_type(
       base = Type::VoidType();
     } else if (b == "char") {
       base = Type::IntegerType(1, !is_unsigned);
-    } else if (b == "short") {
-      base = Type::IntegerType(2, !is_unsigned);
     } else if (b == "int") {
-      if (long_count >= 2) base = Type::IntegerType(8, !is_unsigned);
+      if (is_short) base = Type::IntegerType(2, !is_unsigned);
+      else if (long_count >= 2) base = Type::IntegerType(8, !is_unsigned);
       else base = Type::IntegerType(4, !is_unsigned);
     } else if (b == "float") {
       base = Type::FloatType(4);
@@ -153,15 +162,20 @@ std::pair<Ref<Type>, std::string> parse_c_type(
       base = Type::IntegerType(4, !is_unsigned);
     }
   } else if (base_toks.empty()) {
-    if (long_count >= 2) base = Type::IntegerType(8, !is_unsigned);
+    if (is_short) base = Type::IntegerType(2, !is_unsigned);
+    else if (long_count >= 2) base = Type::IntegerType(8, !is_unsigned);
     else if (long_count == 1 || is_unsigned || is_signed) base = Type::IntegerType(4, !is_unsigned);
     else base = Type::IntegerType(4, true);
   } else {
     base = Type::IntegerType(4, !is_unsigned);
   }
 
+  // Apply `const` to the pointee (e.g. `const char *`), NOT to the pointer itself!
+  if (is_const) {
+    base = TypeBuilder(base).SetConst(true).Finalize();
+  }
   for (size_t i = 0; i < ptr_depth; ++i) {
-    base = Type::PointerType(4, base, (i == 0) ? is_const : false);
+    base = Type::PointerType(4, base);
   }
   return {base, pname};
 }
@@ -227,6 +241,7 @@ Ref<Type> parse_sdk_prototype(
   }
 
   TypeBuilder tb = TypeBuilder::FunctionType(std::move(ret_ty), cc, params, varargs);
+  tb.SetPure(Confidence<bool>(false, BN_FULL_CONFIDENCE));
   if (noreturn) tb.SetFunctionCanReturn(false);
   if (is_syscall) tb.SetSystemCall(true, syscall_id);
   return tb.Finalize();

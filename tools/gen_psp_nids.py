@@ -30,10 +30,19 @@ NORETURN_FUNCS = {
     "sceKernelExitThread",
     "sceKernelExitDeleteThread",
     "sceKernelExitGame",
+    "sceKernelExitGameWithStatus",
     "sceKernelExitVSHVSH",
     "sceKernelExitVSHKernel",
     "sceKernelSelfStopUnloadModule",
+    "sceKernelStopUnloadSelfModule",
+    "sceKernelStopUnloadSelfModuleWithStatus",
     "_sceKernelExitThread",
+}
+
+# Known Sony SDK typos where PSPLibDoc/stubs and headers differ in spelling.
+PROTO_ALIASES = {
+    "sceHprmUnregitserCallback": "sceHprmUnregisterCallback",
+    "sceHprmUnregisterCallback": "sceHprmUnregitserCallback",
 }
 
 CORE_LIBS = {
@@ -81,6 +90,8 @@ TYPE_MAP = [
     (r"\bs16\b", "int16_t"),
     (r"\bu8\b", "uint8_t"),
     (r"\bs8\b", "int8_t"),
+    (r"\bSceULong64\b", "uint64_t"),
+    (r"\bSceLong64\b", "int64_t"),
     (r"\bSceInt\b", "int32_t"),
     (r"\bSceUInt\b", "uint32_t"),
     (r"\bSceBool\b", "int32_t"),
@@ -89,11 +100,18 @@ TYPE_MAP = [
     (r"\bSceUIntPtr\b", "uint32_t"),
     (r"\bSceIntPtr\b", "int32_t"),
     (r"\bSceIores\b", "SceResult"),
+    (r"\bSceMpeg\b", "void *"),
+    (r"\bSceMpegStream\b", "void *"),
+    (r"\bSceMpegRingbufferCB\b", "void *"),
     (r"\bSceKernelThreadEntry\b", "void *"),
     (r"\bSceKernelCallbackFunction\b", "void *"),
     (r"\bSceKernelAlarmHandler\b", "void *"),
     (r"\bSceKernelVTimerHandler\b", "void *"),
+    (r"\bSceKernelThreadEventHandler\b", "void *"),
+    (r"\bSceSysEventHandler\b", "void *"),
+    (r"\bSceUmdCallback\b", "void *"),
     (r"\bPspGeCallback\b", "void *"),
+    (r"\bPspDebugErrorHandler\b", "void *"),
     (r"\bsize_t\b", "SceSize"),
     (r"\bssize_t\b", "SceSSize"),
 ]
@@ -105,14 +123,24 @@ RESULT_RETURN_PREFIXES = (
     "sceMpeg", "sceFont", "scePsmf", "sceNet", "sceHttp", "sceSsl",
     "sceWlan", "sceImpose", "sceHprm", "sceDmac", "sceVaudio",
 )
+# Exclude APIs whose return value is a handle, size, count, offset, model, clock, or channel index!
+NON_RESULT_SUBSTRINGS = (
+    "GetSize", "GetTotal", "GetMax", "GetCount", "GetNum", "GetModel",
+    "GetCpuClock", "GetBusClock", "GetCurrentHcount", "GetCurrentTick",
+    "Lseek", "ListEnQueue", "ChReserve", "RestSample", "InputLength",
+    "GetID", "GetId", "HttpCreate", "Is", "Read", "Write",
+)
 UID_RETURN_EXACT = {
     "sceKernelCreateThread", "sceKernelGetThreadId", "sceKernelCreateSema",
     "sceKernelCreateEventFlag", "sceKernelCreateMbx", "sceKernelCreateMsgPipe",
     "sceKernelCreateVpl", "sceKernelCreateFpl", "sceKernelCreateCallback",
+    "sceKernelCreateMutex", "sceKernelCreateLwMutex", "sceKernelCreateHeap",
+    "sceKernelCreatePartition", "sceKernelCreateVTimer",
     "sceKernelAllocPartitionMemory", "sceKernelLoadModule", "sceKernelLoadModule2",
-    "sceKernelLoadModuleMs", "sceKernelLoadModuleByID", "sceKernelLoadModuleBufferUsbWlan",
+    "sceKernelLoadModuleMs", "sceKernelLoadModuleByID", "sceKernelLoadModuleBuffer",
+    "sceKernelLoadModuleBufferUsbWlan", "sceKernelLoadModuleWithApitype2",
     "sceIoOpen", "sceIoOpenAsync", "sceIoDopen", "sceKernelRegisterSubIntrHandler",
-    "sceKernelSetAlarm", "sceKernelSetSysClockAlarm", "sceKernelCreateVTimer",
+    "sceKernelSetAlarm", "sceKernelSetSysClockAlarm",
 }
 
 
@@ -125,8 +153,7 @@ def strip_comments(text: str) -> str:
 def is_placeholder_name(name: str, lib: str, nid: int) -> bool:
     if not name:
         return True
-    hex_nid = f"{nid:08X}"
-    if name.upper().endswith("_" + hex_nid):
+    if re.search(r"_[0-9A-Fa-f]{8}$", name):
         return True
     if name.startswith("sceKernel_unknown") or name.startswith("UNKNOWN_"):
         return True
@@ -145,28 +172,19 @@ def parse_psplibdoc(psplibdoc_dir: pathlib.Path) -> dict[tuple[str, int], str]:
             lname = (lib_el.findtext("NAME") or "").strip()
             if not lname:
                 continue
-            for fn_el in lib_el.iter("FUNCTION"):
-                nid_s = (fn_el.findtext("NID") or "").strip()
-                fname = (fn_el.findtext("NAME") or "").strip()
-                if not nid_s or not fname:
-                    continue
-                try:
-                    nid = int(nid_s, 16)
-                except ValueError:
-                    continue
-                key = (lname, nid)
-                if key not in nids or is_placeholder_name(nids[key], lname, nid):
-                    nids[key] = fname
-            for var_el in lib_el.iter("VARIABLE"):
-                nid_s = (var_el.findtext("NID") or "").strip()
-                vname = (var_el.findtext("NAME") or "").strip()
-                if not nid_s or not vname:
-                    continue
-                try:
-                    nid = int(nid_s, 16)
-                except ValueError:
-                    continue
-                nids.setdefault((lname, nid), vname)
+            for tag in ("FUNCTION", "VARIABLE"):
+                for el in lib_el.iter(tag):
+                    nid_s = (el.findtext("NID") or "").strip()
+                    ename = (el.findtext("NAME") or "").strip()
+                    if not nid_s or not ename:
+                        continue
+                    try:
+                        nid = int(nid_s, 16)
+                    except ValueError:
+                        continue
+                    key = (lname, nid)
+                    if key not in nids or is_placeholder_name(nids[key], lname, nid):
+                        nids[key] = ename
     return nids
 
 
@@ -190,7 +208,7 @@ def sanitize_psp_proto(raw_ret: str, name: str, raw_args: str) -> str:
     for pat, rep in TYPE_MAP:
         decl = re.sub(pat, rep, decl)
     decl = re.sub(r"\s+", " ", decl).strip()
-    m = re.match(r"^(.+?)\s+" + re.escape(name) + r"\s*\((.*)\)$", decl)
+    m = re.match(r"^(.+?[\s\*])" + re.escape(name) + r"\s*\((.*)\)$", decl)
     if not m:
         return ""
     ret_s = m.group(1).strip()
@@ -207,24 +225,28 @@ def sanitize_psp_proto(raw_ret: str, name: str, raw_args: str) -> str:
         if "(*" in ts:
             return "void *"
         if is_param:
-            ts_clean = re.sub(r"\[\s*[0-9A-Za-z_]*\s*\]", "*", ts)
+            arr_matches = re.findall(r"\[\s*[0-9A-Za-z_]*\s*\]", ts)
+            extra_ptrs = len(arr_matches)
+            ts_clean = re.sub(r"\[\s*[0-9A-Za-z_]*\s*\]", "", ts).strip()
             pm = re.match(r"^(.*[\s\*])([A-Za-z_][A-Za-z0-9_]*)$", ts_clean)
             if pm and pm.group(2) not in SAFE_TYPES:
                 ts_clean = pm.group(1).strip()
             ts = ts_clean
-        is_ptr = "*" in ts
+            if extra_ptrs > 0:
+                ts = ts + (" *" if not ts.endswith("*") else "") + ("*" * (extra_ptrs - 1))
+        ptr_count = ts.count("*")
         base = re.sub(r"\b(const|volatile|struct|union|enum)\b", "", ts)
         base = base.replace("*", " ").strip()
         tokens = base.split()
         if not tokens:
-            return "void *" if is_ptr else None
+            return ("void " + "*" * ptr_count) if ptr_count > 0 else None
         if all(t in SAFE_TYPES for t in tokens):
             ts = re.sub(r"\bstruct\s+", "", ts)
             return re.sub(r"\s+", " ", ts).strip()
-        if is_ptr:
+        if ptr_count > 0:
             const_prefix = "const " if re.search(r"\bconst\b", ts) else ""
-            return f"{const_prefix}void *"
-        # Unknown enum/typedef scalar passed by value -> int32_t (PSP ABI passes all <=32b enums/handles in 1 GPR)
+            return f"{const_prefix}void {'*' * ptr_count}"
+        # Unknown enum/typedef scalar passed by value -> int32_t (only for 32-bit enum/handle types!)
         if len(tokens) == 1 and re.match(r"^(Sce|Psp|PSP|SCE)", tokens[0]):
             return "int32_t"
         return None
@@ -237,7 +259,7 @@ def sanitize_psp_proto(raw_ret: str, name: str, raw_args: str) -> str:
     if name in UID_RETURN_EXACT:
         nret = "SceUID"
     elif nret in {"int", "int32_t", "SceInt32"} and name.startswith(RESULT_RETURN_PREFIXES):
-        if not any(k in name for k in ("GetSize", "GetTotal", "GetMax", "GetCount", "GetNum", "Is", "Read", "Write")):
+        if not any(k in name for k in NON_RESULT_SUBSTRINGS):
             nret = "SceResult"
 
     if not args_s or args_s == "void":
@@ -272,7 +294,12 @@ def sanitize_psp_proto(raw_ret: str, name: str, raw_args: str) -> str:
 
 def collect_prototypes(roots: list[pathlib.Path], known_names: set[str]) -> dict[str, str]:
     protos: dict[str, str] = {}
-    pat = re.compile(r"(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_\s\*]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;{}]*)\)\s*;", re.M)
+    # Match both `int foo(...)` AND pointer-return `void *memcpy(...)` / `void *sceKernelAllocHeapMemory(...)`!
+    pat = re.compile(
+        r"(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_\s]*?(?:\s+|\s*\*+\s*))([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;{}]*)\)\s*;",
+        re.M,
+    )
+    want_names = set(known_names) | set(PROTO_ALIASES.values())
     for root in roots:
         if not root.exists():
             continue
@@ -280,14 +307,19 @@ def collect_prototypes(roots: list[pathlib.Path], known_names: set[str]) -> dict
             clean = strip_comments(hdr.read_text(encoding="utf-8", errors="replace"))
             for m in pat.finditer(clean):
                 ret, name, args = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
-                if name not in known_names or name in protos:
+                if name not in want_names or name in protos:
                     continue
                 if ret.startswith("#"):
                     continue
                 p = sanitize_psp_proto(ret, name, args)
                 if p:
                     protos[name] = p
-    return protos
+    # Propagate spelling aliases (e.g. sceHprmUnregitserCallback <-> sceHprmUnregisterCallback)
+    for alias_name, canonical in PROTO_ALIASES.items():
+        if alias_name in known_names and alias_name not in protos and canonical in protos:
+            protos[alias_name] = re.sub(r"\b" + re.escape(canonical) + r"\b", alias_name, protos[canonical], count=1)
+    # Keep only names that exist in known_names
+    return {k: v for k, v in protos.items() if k in known_names}
 
 
 def c_escape(s: str) -> str:
@@ -308,23 +340,13 @@ def main() -> int:
     for lib, nid, name in SYSLIB_NIDS:
         nids[(lib, nid)] = name
 
-    # Group by library name and serialize compact binary blob for zlib compression:
-    # Format:
-    #   u32 num_libs
-    #   repeat num_libs:
-    #     u8 lib_len, bytes lib_name, u16 num_entries
-    #     repeat num_entries (sorted by nid ascending):
-    #       u32 nid, u8 name_len, bytes name
     by_lib: dict[str, list[tuple[int, str]]] = {}
-    core_func_names: set[str] = set()
     all_func_names: set[str] = set()
     for (lib, nid), name in nids.items():
         if is_placeholder_name(name, lib, nid):
             continue
         by_lib.setdefault(lib, []).append((nid, name))
         all_func_names.add(name)
-        if lib in CORE_LIBS:
-            core_func_names.add(name)
 
     blob = bytearray()
     libs_sorted = sorted(by_lib.items(), key=lambda kv: kv[0])
@@ -343,7 +365,6 @@ def main() -> int:
 
     compressed = zlib.compress(bytes(blob), 9)
 
-    # Collect clean prototypes from pspsdk and uofw (preferring pspsdk first, then uofw).
     protos = collect_prototypes([pspsdk_dir / "src", uofw_dir / "include"], all_func_names)
 
     # Ensure critical syslib & noreturn prototypes are always present.
@@ -354,8 +375,15 @@ def main() -> int:
     protos["sceKernelExitThread"] = "void sceKernelExitThread(int32_t status)"
     protos["sceKernelExitDeleteThread"] = "void sceKernelExitDeleteThread(int32_t status)"
     protos["sceKernelExitGame"] = "void sceKernelExitGame(void)"
+    protos["sceKernelExitGameWithStatus"] = "void sceKernelExitGameWithStatus(int32_t status)"
     protos["sceKernelSelfStopUnloadModule"] = (
         "void sceKernelSelfStopUnloadModule(int32_t unknown, SceSize argsize, void *argp)"
+    )
+    protos["sceKernelStopUnloadSelfModule"] = (
+        "void sceKernelStopUnloadSelfModule(SceSize argsize, void *argp, int32_t *status, void *option)"
+    )
+    protos["sceKernelStopUnloadSelfModuleWithStatus"] = (
+        "void sceKernelStopUnloadSelfModuleWithStatus(int32_t exitcode, SceSize argsize, void *argp, int32_t *status, void *option)"
     )
 
     lines = [

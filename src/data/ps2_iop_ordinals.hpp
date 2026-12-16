@@ -11,6 +11,7 @@ struct Ps2IopOrdinalEntry {
   uint16_t ordinal;
   const char* name;
   const char* prototype; // Empty string if only symbol name is known
+  bool noreturn;
 };
 
 const Ps2IopOrdinalEntry* lookup_ps2_iop_ordinal(std::string_view lib, uint16_t ordinal);

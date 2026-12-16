@@ -11,6 +11,7 @@ import re
 import sys
 
 NORETURN_SYSCALLS = {
+    "RFU000_FullReset",
     "KExit",
     "Exit",
     "_LoadExecPS2",
@@ -20,20 +21,26 @@ NORETURN_SYSCALLS = {
     "ExitThread",
     "ExitDeleteThread",
     "ExecOSD",
+    "_ExecOSD",
+    "ExecPSX",
 }
 
-# Fallback PCSX2/BIOS ROM slots not always listed with prototypes in kernel.h
+# Fallback PCSX2/BIOS ROM and commercial Sony SDK slots not in ps2sdk syscallnr.h
 EXTRA_SLOTS: dict[int, tuple[str, str]] = {
     0x00: ("RFU000_FullReset", "void RFU000_FullReset(void)"),
     0x03: ("RFU003", "void RFU003(void)"),
-    0x65: ("RFU101", "int RFU101(void)"),
-    0x78: ("SetGsHParam", "void SetGsHParam(void *p)"),
-    0x79: ("SetGsVParam", "void SetGsVParam(void *p)"),
-    0x7A: ("GetGsHParam", "void *GetGsHParam(void)"),
-    0x7B: ("GetGsVParam", "void *GetGsVParam(void)"),
+    -0x08: ("iResumeT3IntrDispatch", "void iResumeT3IntrDispatch(void)"),
+    0x3F: ("RFU063", "int32_t RFU063(void)"),
+    0x49: ("RFU073", "int32_t RFU073(void)"),
+    -0x53: ("iSetEventFlag_isr", "int32_t iSetEventFlag_isr(int32_t ef_id, uint32_t bits)"),
+    -0x54: ("iResumeIntrDispatch", "void iResumeIntrDispatch(void)"),
+    -0x5A: ("RFU090_iReferEventFlagStatus", "int32_t RFU090_iReferEventFlagStatus(int32_t ef_id, void *info)"),
+    0x65: ("RFU101", "int32_t RFU101(void)"),
+    0xFD: ("ReleaseAlarm_sce", "int32_t ReleaseAlarm_sce(int32_t alarm_id)"),
+    -0xFE: ("iSetAlarm_sce", "int32_t iSetAlarm_sce(uint16_t time, void (*callback)(int32_t, uint16_t, void *), void *common)"),
 }
 
-# Curated clean C prototypes for the core PS2 EE BIOS syscalls (supplementing header parsing).
+# Curated clean C prototypes for core PS2 EE BIOS syscalls (highest priority over header parsing).
 CURATED_PROTOS: dict[str, str] = {
     "ResetEE": "void ResetEE(uint32_t init_bitfield)",
     "SetGsCrt": "void SetGsCrt(int16_t interlace, int16_t pal_ntsc, int16_t field)",
@@ -44,6 +51,8 @@ CURATED_PROTOS: dict[str, str] = {
     "_ExecPS2": "void _ExecPS2(void *entry, void *gp, int32_t argc, char **argv)",
     "ExecPS2": "void ExecPS2(void *entry, void *gp, int32_t argc, char **argv)",
     "ExecOSD": "void ExecOSD(int32_t argc, char **argv)",
+    "_ExecOSD": "void _ExecOSD(int32_t argc, char **argv)",
+    "ExecPSX": "void ExecPSX(int32_t argc, char **argv)",
     "AddIntcHandler": "int32_t AddIntcHandler(int32_t cause, int32_t (*handler)(int32_t), int32_t next)",
     "AddIntcHandler2": "int32_t AddIntcHandler2(int32_t cause, int32_t (*handler)(int32_t, void *, void *), int32_t next, void *arg)",
     "RemoveIntcHandler": "int32_t RemoveIntcHandler(int32_t cause, int32_t handler_id)",
@@ -101,10 +110,10 @@ CURATED_PROTOS: dict[str, str] = {
     "iReferSemaStatus": "int32_t iReferSemaStatus(int32_t sema_id, ee_sema_t *sema)",
     "SetOsdConfigParam": "void SetOsdConfigParam(void *addr)",
     "GetOsdConfigParam": "void GetOsdConfigParam(void *addr)",
-    "GetGsHParam": "void *GetGsHParam(void)",
-    "GetGsVParam": "void *GetGsVParam(void)",
-    "SetGsHParam": "void SetGsHParam(void *p)",
-    "SetGsVParam": "void SetGsVParam(void *p)",
+    "GetGsHParam": "void GetGsHParam(void *addr1, void *addr2, void *addr3)",
+    "GetGsVParam": "int32_t GetGsVParam(void)",
+    "SetGsHParam": "void SetGsHParam(void *addr1, void *addr2, void *addr3, void *addr4)",
+    "SetGsVParam": "void SetGsVParam(int32_t param)",
     "FlushCache": "void FlushCache(int32_t mode)",
     "iFlushCache": "void iFlushCache(int32_t mode)",
     "GsGetIMR": "uint64_t GsGetIMR(void)",
@@ -130,6 +139,45 @@ CURATED_PROTOS: dict[str, str] = {
     "DisableDmacHandler": "int32_t DisableDmacHandler(int32_t channel)",
     "SifStopDma": "void SifStopDma(void)",
 }
+
+KERNEL_H_TYPE_MAP = [
+    (r"\b__attribute__\s*\(\([^)]*\)\)", ""),
+    (r"\bextern\b", ""),
+    (r"\bu64\b", "uint64_t"),
+    (r"\bs64\b", "int64_t"),
+    (r"\bu32\b", "uint32_t"),
+    (r"\bs32\b", "int32_t"),
+    (r"\bu16\b", "uint16_t"),
+    (r"\bs16\b", "int16_t"),
+    (r"\bu8\b", "uint8_t"),
+    (r"\bs8\b", "int8_t"),
+]
+
+
+def parse_kernel_h_protos(path: pathlib.Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    text = path.read_text(encoding="utf-8", errors="replace")
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    out: dict[str, str] = {}
+    pat = re.compile(
+        r"^\s*extern\s+([A-Za-z_][A-Za-z0-9_\s]*?(?:\s+|\s*\*+\s*))([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;{}]*)\)\s*(?:__attribute__\s*\(\([^)]*\)\))?\s*;",
+        re.M,
+    )
+    for m in pat.finditer(text):
+        ret = m.group(1).strip()
+        name = m.group(2).strip()
+        args = m.group(3).strip()
+        decl = f"{ret} {name}({args})"
+        for pat_t, rep_t in KERNEL_H_TYPE_MAP:
+            decl = re.sub(pat_t, rep_t, decl)
+        # Convert array params `char *args[]` -> `char **args`
+        decl = re.sub(r"([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*[0-9A-Za-z_]*\s*\]", r"*\1", decl)
+        decl = re.sub(r"\s+", " ", decl).strip()
+        decl = re.sub(r"\(\s*\)", "(void)", decl)
+        out[name] = decl
+    return out
 
 
 def parse_syscallnr(path: pathlib.Path) -> list[tuple[int, str]]:
@@ -164,27 +212,31 @@ def parse_syscallnr(path: pathlib.Path) -> list[tuple[int, str]]:
         except ValueError:
             return None
 
-    # Deduplicate by signed number: keep first canonical name for each ID.
+    # Deduplicate by signed number: prefer real descriptive names over RFU### placeholders!
     by_num: dict[int, str] = {}
     for name, expr in ordered:
         num = eval_expr(expr)
         if num is None:
             continue
-        if num not in by_num:
+        if num not in by_num or (by_num[num].startswith("RFU") and not name.startswith("RFU")):
             by_num[num] = name
     for num, (name, _) in EXTRA_SLOTS.items():
         by_num.setdefault(num, name)
     return sorted(by_num.items(), key=lambda kv: kv[0])
 
 
-def clean_proto(name: str) -> str:
+def clean_proto(name: str, kernel_protos: dict[str, str]) -> str:
     if name in CURATED_PROTOS:
         return CURATED_PROTOS[name]
+    if name in kernel_protos:
+        return kernel_protos[name]
     for prefix in ("_i", "isce", "sce", "i", "_"):
         if name.startswith(prefix):
             base = name[len(prefix):]
             if base in CURATED_PROTOS:
                 return re.sub(r"\b" + re.escape(base) + r"\b", name, CURATED_PROTOS[base], count=1)
+            if base in kernel_protos:
+                return re.sub(r"\b" + re.escape(base) + r"\b", name, kernel_protos[base], count=1)
     for slot_name, slot_proto in EXTRA_SLOTS.values():
         if slot_name == name:
             return slot_proto
@@ -202,15 +254,17 @@ def main() -> int:
     ps2sdk = pathlib.Path(sys.argv[1])
     out_path = pathlib.Path(sys.argv[2])
     nr_path = ps2sdk / "ee" / "kernel" / "include" / "syscallnr.h"
+    kernel_h = ps2sdk / "ee" / "kernel" / "include" / "kernel.h"
+    kernel_protos = parse_kernel_h_protos(kernel_h)
     entries = parse_syscallnr(nr_path)
 
     lines = [
-        "// Auto-generated by tools/gen_ps2_syscalls.py from ps2sdk syscallnr.h.",
+        "// Auto-generated by tools/gen_ps2_syscalls.py from ps2sdk syscallnr.h and kernel.h.",
         f"// Total distinct signed PS2 EE syscalls: {len(entries)}",
         "static const Ps2EeSyscallEntry kPs2EeSyscalls[] = {",
     ]
     for num, name in entries:
-        proto = clean_proto(name)
+        proto = clean_proto(name, kernel_protos)
         noreturn = "true" if name in NORETURN_SYSCALLS else "false"
         lines.append(f'    {{{num}, "{c_escape(name)}", "{c_escape(proto)}", {noreturn}}},')
     lines.append("};")

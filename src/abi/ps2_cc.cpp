@@ -78,7 +78,7 @@ class Ps2EeCallingConvention final : public CallingConvention {
         gpr_hi(REG_A0), gpr_hi(REG_A1), gpr_hi(REG_A2), gpr_hi(REG_A3),
         gpr_hi(REG_T0), gpr_hi(REG_T1), gpr_hi(REG_T2), gpr_hi(REG_T3),
         gpr_hi(REG_T4), gpr_hi(REG_T5), gpr_hi(REG_T6), gpr_hi(REG_T7),
-        gpr_hi(REG_T8), gpr_hi(REG_T9),
+        gpr_hi(REG_T8), gpr_hi(REG_T9), gpr_hi(REG_RA),
     };
     for (uint32_t f = 0; f < 20; ++f) r.push_back(fpr_reg(f));
     if (m_n32) {
@@ -94,7 +94,7 @@ class Ps2EeCallingConvention final : public CallingConvention {
         REG_FP, REG_SP, REG_GP,
         gpr_hi(REG_S0), gpr_hi(REG_S1), gpr_hi(REG_S2), gpr_hi(REG_S3),
         gpr_hi(REG_S4), gpr_hi(REG_S5), gpr_hi(REG_S6), gpr_hi(REG_S7),
-        gpr_hi(REG_FP), gpr_hi(REG_RA),
+        gpr_hi(REG_FP), gpr_hi(REG_SP), gpr_hi(REG_GP),
     };
     if (m_n32) {
       for (uint32_t f = 20; f <= 30; f += 2) r.push_back(fpr_reg(f));
@@ -254,17 +254,33 @@ class Ps2EeSyscallConvention final : public CallingConvention {
   bool IsEligibleForHeuristics() override { return false; }
 
   std::vector<uint32_t> GetCallerSavedRegisters() override {
-    return {REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3, REG_T0, REG_T1, REG_T2, REG_T3, REG_SYSCALL_NUM};
+    std::vector<uint32_t> r = {
+        REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3,
+        REG_T0, REG_T1, REG_T2, REG_T3, REG_T4, REG_T5, REG_T6, REG_T7,
+        REG_T8, REG_T9, REG_LO, REG_HI, REG_LO1, REG_HI1, REG_SA, REG_FACC,
+        REG_SYSCALL_NUM,
+        gpr_hi(REG_AT), gpr_hi(REG_V0), gpr_hi(REG_V1),
+        gpr_hi(REG_A0), gpr_hi(REG_A1), gpr_hi(REG_A2), gpr_hi(REG_A3),
+        gpr_hi(REG_T0), gpr_hi(REG_T1), gpr_hi(REG_T2), gpr_hi(REG_T3),
+        gpr_hi(REG_T4), gpr_hi(REG_T5), gpr_hi(REG_T6), gpr_hi(REG_T7),
+        gpr_hi(REG_T8), gpr_hi(REG_T9),
+    };
+    for (uint32_t f = 0; f < 20; ++f) r.push_back(fpr_reg(f));
+    return r;
   }
   std::vector<uint32_t> GetCalleeSavedRegisters() override {
     std::vector<uint32_t> r = {
-        REG_S0, REG_S1, REG_S2, REG_S3, REG_S4, REG_S5, REG_S6, REG_S7, REG_FP, REG_SP, REG_GP, REG_RA,
+        REG_S0, REG_S1, REG_S2, REG_S3, REG_S4, REG_S5, REG_S6, REG_S7,
+        REG_FP, REG_SP, REG_GP, REG_RA,
+        gpr_hi(REG_S0), gpr_hi(REG_S1), gpr_hi(REG_S2), gpr_hi(REG_S3),
+        gpr_hi(REG_S4), gpr_hi(REG_S5), gpr_hi(REG_S6), gpr_hi(REG_S7),
+        gpr_hi(REG_FP), gpr_hi(REG_SP), gpr_hi(REG_GP), gpr_hi(REG_RA),
     };
     for (uint32_t f = 20; f <= 31; ++f) r.push_back(fpr_reg(f));
     return r;
   }
   std::vector<uint32_t> GetIntegerArgumentRegisters() override {
-    return {REG_SYSCALL_NUM, REG_A0, REG_A1, REG_A2, REG_A3, REG_T0, REG_T1};
+    return {REG_SYSCALL_NUM, REG_A0, REG_A1, REG_A2, REG_A3, REG_T0, REG_T1, REG_T2, REG_T3};
   }
   uint32_t GetIntegerReturnValueRegister() override { return REG_V0; }
   std::vector<uint32_t> GetImplicitlyDefinedRegisters() override { return {REG_ZERO, REG_GP}; }
@@ -308,7 +324,7 @@ class Ps2VuCallConvention final : public CallingConvention {
 
   std::vector<uint32_t> GetCallerSavedRegisters() override {
     std::vector<uint32_t> r;
-    for (uint8_t i = 1; i <= 14; ++i) r.push_back(vu::vi_reg(i));
+    for (uint8_t i = 1; i <= 15; ++i) r.push_back(vu::vi_reg(i));
     for (uint8_t vf = 1; vf <= 31; ++vf) {
       for (uint8_t l = 0; l < 4; ++l) r.push_back(vu::vf_reg(vf, l));
     }
@@ -316,6 +332,7 @@ class Ps2VuCallConvention final : public CallingConvention {
     r.push_back(vu::VU_REG_I);
     r.push_back(vu::VU_REG_Q);
     r.push_back(vu::VU_REG_P);
+    r.push_back(vu::VU_REG_R);
     r.push_back(vu::VU_REG_MAC);
     r.push_back(vu::VU_REG_STATUS);
     r.push_back(vu::VU_REG_CLIP);
@@ -323,7 +340,7 @@ class Ps2VuCallConvention final : public CallingConvention {
   }
 
   std::vector<uint32_t> GetCalleeSavedRegisters() override {
-    return {vu::vi_reg(15), vu::VU_REG_DATA_BASE, vu::VU_REG_SP};
+    return {vu::VU_REG_DATA_BASE, vu::VU_REG_SP};
   }
 
   std::vector<uint32_t> GetIntegerArgumentRegisters() override {

@@ -74,7 +74,7 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
     reg_type("iop_thread_t", Type::StructureType(sb.Finalize()));
   }
 
-  // iop_thread_info_t
+  // iop_thread_info_t (0x44 bytes per ps2sdk thbase.h)
   {
     StructureBuilder sb;
     sb.AddMemberAtOffset(u32, "attr", 0x00);
@@ -90,11 +90,12 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
     sb.AddMemberAtOffset(i32, "waitId", 0x28);
     sb.AddMemberAtOffset(i32, "wakeupCount", 0x2C);
     sb.AddMemberAtOffset(pvoid, "regContext", 0x30);
-    sb.SetWidth(0x34);
+    sb.AddMemberAtOffset(Type::ArrayType(u32, 4), "reserved", 0x34);
+    sb.SetWidth(0x44);
     reg_type("iop_thread_info_t", Type::StructureType(sb.Finalize()));
   }
 
-  // iop_sema_t / iop_sema_info_t
+  // iop_sema_t / iop_sema_info_t (0x20 bytes per ps2sdk thsemap.h)
   {
     StructureBuilder sb;
     sb.AddMemberAtOffset(u32, "attr", 0x00);
@@ -112,11 +113,12 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
     sb.AddMemberAtOffset(i32, "max", 0x0C);
     sb.AddMemberAtOffset(i32, "current", 0x10);
     sb.AddMemberAtOffset(i32, "numWaitThreads", 0x14);
-    sb.SetWidth(0x18);
+    sb.AddMemberAtOffset(Type::ArrayType(i32, 2), "reserved", 0x18);
+    sb.SetWidth(0x20);
     reg_type("iop_sema_info_t", Type::StructureType(sb.Finalize()));
   }
 
-  // iop_event_t / iop_event_info_t
+  // iop_event_t / iop_event_info_t (0x1C bytes per ps2sdk thevent.h)
   {
     StructureBuilder sb;
     sb.AddMemberAtOffset(u32, "attr", 0x00);
@@ -132,11 +134,13 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
     sb.AddMemberAtOffset(u32, "initBits", 0x08);
     sb.AddMemberAtOffset(u32, "currBits", 0x0C);
     sb.AddMemberAtOffset(i32, "numThreads", 0x10);
-    sb.SetWidth(0x14);
+    sb.AddMemberAtOffset(i32, "reserved1", 0x14);
+    sb.AddMemberAtOffset(i32, "reserved2", 0x18);
+    sb.SetWidth(0x1C);
     reg_type("iop_event_info_t", Type::StructureType(sb.Finalize()));
   }
 
-  // iop_mbx_t / iop_mbx_status_t
+  // iop_mbx_t / iop_mbx_status_t (0x1C bytes per ps2sdk thmsgbx.h)
   {
     StructureBuilder sb;
     sb.AddMemberAtOffset(u32, "attr", 0x00);
@@ -151,7 +155,8 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
     sb.AddMemberAtOffset(i32, "numWaitThreads", 0x08);
     sb.AddMemberAtOffset(i32, "numMessage", 0x0C);
     sb.AddMemberAtOffset(pvoid, "topPacket", 0x10);
-    sb.SetWidth(0x14);
+    sb.AddMemberAtOffset(Type::ArrayType(i32, 2), "reserved", 0x14);
+    sb.SetWidth(0x1C);
     reg_type("iop_mbx_status_t", Type::StructureType(sb.Finalize()));
   }
 
@@ -186,6 +191,7 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
     sb.SetWidth(0x10);
     reg_type("SifCmdHeader_t", Type::StructureType(sb.Finalize()));
   }
+  // SIF RPC types on IOP (matching ps2sdk common/include/sifrpc-common.h)
   {
     StructureBuilder sb;
     sb.AddMemberAtOffset(pvoid, "pkt_addr", 0x00);
@@ -193,15 +199,58 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
     sb.AddMemberAtOffset(i32, "sema_id", 0x08);
     sb.AddMemberAtOffset(u32, "mode", 0x0C);
     sb.SetWidth(0x10);
+    reg_type("SifRpcHeader_t", Type::StructureType(sb.Finalize()));
+  }
+  {
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(Type::NamedType(QualifiedName("SifRpcHeader_t"), types["SifRpcHeader_t"]), "hdr", 0x00);
+    sb.AddMemberAtOffset(u32, "command", 0x10);
+    sb.AddMemberAtOffset(pvoid, "buf", 0x14);
+    sb.AddMemberAtOffset(pvoid, "cbuf", 0x18);
+    sb.AddMemberAtOffset(pvoid, "end_function", 0x1C);
+    sb.AddMemberAtOffset(pvoid, "end_param", 0x20);
+    sb.AddMemberAtOffset(pvoid, "server", 0x24);
+    sb.SetWidth(0x28);
     reg_type("SifRpcClientData_t", Type::StructureType(sb.Finalize()));
+  }
+  {
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(i32, "sid", 0x00);
+    sb.AddMemberAtOffset(pvoid, "func", 0x04);
+    sb.AddMemberAtOffset(pvoid, "buf", 0x08);
+    sb.AddMemberAtOffset(i32, "size", 0x0C);
+    sb.AddMemberAtOffset(pvoid, "cfunc", 0x10);
+    sb.AddMemberAtOffset(pvoid, "cbuf", 0x14);
+    sb.AddMemberAtOffset(i32, "size2", 0x18);
+    sb.AddMemberAtOffset(pvoid, "client", 0x1C);
+    sb.AddMemberAtOffset(pvoid, "pkt_addr", 0x20);
+    sb.AddMemberAtOffset(i32, "rpc_number", 0x24);
+    sb.AddMemberAtOffset(pvoid, "recvbuf", 0x28);
+    sb.AddMemberAtOffset(i32, "rsize", 0x2C);
+    sb.AddMemberAtOffset(i32, "rmode", 0x30);
+    sb.AddMemberAtOffset(i32, "rid", 0x34);
+    sb.AddMemberAtOffset(pvoid, "link", 0x38);
+    sb.AddMemberAtOffset(pvoid, "next", 0x3C);
+    sb.AddMemberAtOffset(pvoid, "base", 0x40);
+    sb.SetWidth(0x44);
     reg_type("SifRpcServerData_t", Type::StructureType(sb.Finalize()));
+  }
+  {
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(i32, "thread_id", 0x00);
+    sb.AddMemberAtOffset(i32, "active", 0x04);
+    sb.AddMemberAtOffset(pvoid, "link", 0x08);
+    sb.AddMemberAtOffset(pvoid, "start", 0x0C);
+    sb.AddMemberAtOffset(pvoid, "end", 0x10);
+    sb.AddMemberAtOffset(pvoid, "next", 0x14);
+    sb.SetWidth(0x18);
     reg_type("SifRpcDataQueue_t", Type::StructureType(sb.Finalize()));
   }
 
   // Register all typed IOP SDK functions in ps2-iop-sdk TypeLibrary!
   for (const auto* e = data::ps2_iop_ordinals_begin(); e != data::ps2_iop_ordinals_end(); ++e) {
     if (!e->prototype || !e->prototype[0]) continue;
-    Ref<Type> fty = parse_sdk_prototype(e->prototype, cc, types, false, false, 0);
+    Ref<Type> fty = parse_sdk_prototype(e->prototype, cc, types, e->noreturn, false, 0);
     if (fty) {
       tl->AddNamedObject(QualifiedName(e->name), fty);
     }
