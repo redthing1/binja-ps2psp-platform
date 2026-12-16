@@ -388,216 +388,7 @@ class PspBinaryView final : public BinaryView {
  public:
   explicit PspBinaryView(BinaryView* data) : BinaryView("PSP", data->GetFile(), data) {}
 
-  bool Init() override {
-    if (GetFile() && GetFile()->IsBackedByDatabase()) {
-      if (auto md = QueryMetadata("ps2psp.entry"); md && md->IsUnsignedInteger()) {
-        m_entry = md->GetUnsignedInteger();
-      }
-      return true;
-    }
-
-    Ref<BinaryView> raw = GetParentView();
-    Elf32Image elf;
-    if (!parse_elf32(raw, elf, true)) return false;
-
-    Ref<Architecture> arch = Architecture::GetByName("psp-allegrex");
-    Ref<Platform> plat = Platform::GetByName("psp-allegrex");
-    if (!arch || !plat) return false;
-
-    SetDefaultArchitecture(arch);
-    SetDefaultPlatform(plat);
-
-    bool is_kernel = false;
-    SceModuleInfoData mod = locate_modinfo(raw, elf, is_kernel);
-    const bool is_prx = (elf.ehdr.e_type == kElfEtScePrx);
-
-    // Choose base address for PRX (honoring phdr[0].p_align!)
-    uint32_t prx_base = 0;
-    if (is_prx) {
-      const uint32_t align = (!elf.phdrs.empty() && elf.phdrs[0].p_align > 0x100u &&
-                              (elf.phdrs[0].p_align & (elf.phdrs[0].p_align - 1u)) == 0)
-                                 ? elf.phdrs[0].p_align
-                                 : 0x100u;
-      prx_base = align_up_u32(is_kernel ? kPspKernelDefaultBase : kPspUserDefaultBase, align);
-    }
-
-    // Load PT_LOAD segments into memory buffers so Type A / Type B PRX relocs patch cleanly without mutating Raw.
-    std::vector<LoadedSeg> segs;
-    uint32_t next_vaddr = prx_base;
-    for (size_t pi = 0; pi < elf.phdrs.size(); ++pi) {
-      const auto& ph = elf.phdrs[pi];
-      if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
-      LoadedSeg ls;
-      ls.phdr_index = pi;
-      ls.orig_vaddr = ph.p_vaddr;
-      if (is_prx) {
-        const uint32_t align = (ph.p_align > 1 && (ph.p_align & (ph.p_align - 1u)) == 0) ? ph.p_align : 16u;
-        ls.mapped_vaddr = (segs.empty() ? prx_base : align_up_u32(next_vaddr, align));
-        // If multi-PT_LOAD PRX uses relative p_vaddr from 0, preserve exact delta when >= orig_vaddr.
-        if (segs.empty()) {
-          ls.mapped_vaddr = prx_base + ph.p_vaddr;
-        }
-        next_vaddr = ls.mapped_vaddr + ph.p_memsz;
-      } else {
-        ls.mapped_vaddr = ph.p_vaddr;
-      }
-      ls.filesz = ph.p_filesz;
-      ls.memsz = ph.p_memsz;
-      if (ph.p_filesz > 0) {
-        DataBuffer fbuf = raw->ReadBuffer(ph.p_offset, ph.p_filesz);
-        ls.data.assign(static_cast<const uint8_t*>(fbuf.GetData()),
-                       static_cast<const uint8_t*>(fbuf.GetData()) + fbuf.GetLength());
-        if (ls.data.size() < ph.p_filesz) ls.data.resize(ph.p_filesz, 0);
-      }
-      segs.push_back(std::move(ls));
-    }
-    if (segs.empty()) return false;
-
-    const uint32_t primary_rebase = segs[0].mapped_vaddr - segs[0].orig_vaddr;
-
-    // Apply PRX relocations (section Type A on SHF_ALLOC targets take precedence over PT_PSPREL1!).
-    if (is_prx) {
-      bool applied_sec_relA = false;
-      for (const auto& sh : elf.shdrs) {
-        if (sh.sh_type != kShtPspRel1 || sh.sh_size < 8) continue;
-        if (sh.sh_info < elf.shdrs.size() && !(elf.shdrs[sh.sh_info].sh_flags & kShfAlloc)) continue;
-        if (sh.sh_offset <= raw->GetLength() && sh.sh_size <= raw->GetLength() - sh.sh_offset) {
-          DataBuffer rbuf = raw->ReadBuffer(sh.sh_offset, sh.sh_size);
-          apply_psp_type_a(static_cast<const uint8_t*>(rbuf.GetData()), rbuf.GetLength(), segs);
-          applied_sec_relA = true;
-        }
-      }
-      const bool is_reboot_core = (mod.mod_name == "sceSystemMemoryManager" || mod.mod_name == "sceModuleManager" ||
-                                   mod.mod_name == "sceLoaderCore");
-      for (size_t pi = 0; pi < elf.phdrs.size(); ++pi) {
-        const auto& ph = elf.phdrs[pi];
-        if (ph.p_type == kPtPspRel1 && !applied_sec_relA && ph.p_filesz >= 8 &&
-            ph.p_offset <= raw->GetLength() && ph.p_filesz <= raw->GetLength() - ph.p_offset) {
-          DataBuffer rbuf = raw->ReadBuffer(ph.p_offset, ph.p_filesz);
-          apply_psp_type_a(static_cast<const uint8_t*>(rbuf.GetData()), rbuf.GetLength(), segs);
-        } else if (ph.p_type == kPtPspRel2 && ph.p_filesz >= 6 &&
-                   ph.p_offset <= raw->GetLength() && ph.p_filesz <= raw->GetLength() - ph.p_offset) {
-          DataBuffer rbuf = raw->ReadBuffer(ph.p_offset, ph.p_filesz);
-          apply_psp_type_b(static_cast<const uint8_t*>(rbuf.GetData()), rbuf.GetLength(), pi, is_reboot_core, segs);
-        }
-      }
-    }
-
-    // Collect read-only data ranges (.rodata*, .lib.ent*, .lib.stub*, .xtab*) so jump tables resolve cleanly!
-    std::vector<AddrRange> ro_ranges;
-    for (const auto& sh : elf.shdrs) {
-      if (sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
-      const bool is_ro = sh.name.rfind(".rodata", 0) == 0 || sh.name.rfind(".lib.ent", 0) == 0 ||
-                         sh.name.rfind(".lib.stub", 0) == 0 || !(sh.sh_flags & (kShfWrite | kShfExecinstr));
-      if (is_ro) {
-        const uint64_t s = static_cast<uint64_t>(sh.sh_addr) + primary_rebase;
-        ro_ranges.push_back({s, s + sh.sh_size});
-      }
-    }
-
-    // Map all PT_LOAD segments (using MemoryMap::AddDataMemoryRegion when PRX relocated, else AddAutoSegment).
-    for (size_t i = 0; i < segs.size(); ++i) {
-      const auto& ph = elf.phdrs[segs[i].phdr_index];
-      map_pt_load_splitting_ro(this, ph, segs[i].mapped_vaddr, ro_ranges, "psp_seg" + std::to_string(i),
-                               is_prx ? &segs[i].data : nullptr);
-    }
-
-    // Add ELF sections (fixing the BSS trap: if .bss sh_size==0 while p_memsz > p_filesz, synthesize .bss!)
-    bool has_nonzero_bss_sec = false;
-    for (const auto& sh : elf.shdrs) {
-      if (sh.name.empty() || sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
-      const uint64_t s = static_cast<uint64_t>(sh.sh_addr) + primary_rebase;
-      BNSectionSemantics sem = ReadOnlyDataSectionSemantics;
-      if (sh.sh_flags & kShfExecinstr) sem = ReadOnlyCodeSectionSemantics;
-      else if ((sh.sh_flags & kShfWrite) || sh.sh_type == kShtNobits) sem = ReadWriteDataSectionSemantics;
-      if (sh.name == ".bss" || sh.sh_type == kShtNobits) has_nonzero_bss_sec = true;
-      AddAutoSection(sh.name, s, sh.sh_size, sem);
-    }
-    if (!has_nonzero_bss_sec) {
-      for (const auto& ls : segs) {
-        if (ls.memsz > ls.filesz) {
-          AddAutoSection(".bss", static_cast<uint64_t>(ls.mapped_vaddr) + ls.filesz, ls.memsz - ls.filesz,
-                         ReadWriteDataSectionSemantics);
-        }
-      }
-    }
-
-    // Map PSP Scratchpad, VRAM, and KSEG1 MMIO where non-overlapping
-    add_unbacked_region_if_free(this, "PSP_SCRATCHPAD", 0x00010000, 0x4000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "PSP_VRAM", 0x04000000, 0x200000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "PSP_MMIO_SYS", 0xBC100000, 0x600000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "PSP_MMIO_GE", 0xBD400000, 0x1000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "PSP_MMIO_KIRK", 0xBDE00000, 0x1000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "PSP_MMIO_IO", 0xBE000000, 0x750000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    data::apply_mmio_table(this, data::psp_mmio_begin(), data::psp_mmio_end());
-
-    // Locate SceModuleInfo vaddr in mapped view (so we read relocated gp/ent/stub pointers!).
-    uint64_t modinfo_vaddr = 0;
-    if (mod.valid) {
-      if (const auto* msh = elf.find_section(".rodata.sceModuleInfo"); msh && msh->sh_addr != 0) {
-        modinfo_vaddr = static_cast<uint64_t>(msh->sh_addr) + primary_rebase;
-      } else {
-        uint64_t orig_v = 0;
-        if (elf.file_off_to_vaddr(mod.file_offset, orig_v)) {
-          modinfo_vaddr = orig_v + primary_rebase;
-        }
-      }
-    }
-
-    // Seed metadata (gp_value, module name, modinfo vaddr)
-    if (modinfo_vaddr != 0 && IsValidOffset(modinfo_vaddr)) {
-      StoreMetadata("ps2psp.modinfo_addr", new Metadata(modinfo_vaddr));
-      uint8_t mb[52];
-      if (Read(mb, modinfo_vaddr, 52) == 52) {
-        uint32_t gp = rd_u32_le(mb + 0x20);
-        if (gp != 0) {
-          if (is_prx && gp < prx_base && IsValidOffset(static_cast<uint64_t>(gp) + primary_rebase)) {
-            gp += primary_rebase;
-          }
-          StoreMetadata("ps2psp.gp", new Metadata(static_cast<uint64_t>(gp)));
-        }
-      }
-      if (!mod.mod_name.empty()) {
-        StoreMetadata("ps2psp.psp_module_name", new Metadata(mod.mod_name));
-      }
-      resolve_psp_module_tables(this, plat, modinfo_vaddr);
-    }
-
-    // Import ELF symbols if unstripped
-    import_elf_symbols(this, plat, elf, primary_rebase);
-
-    // Entry point: ELF e_entry (rebased if PRX), or module_start resolved from .lib.ent
-    if (elf.ehdr.e_entry != 0) {
-      const uint64_t ep = static_cast<uint64_t>(elf.ehdr.e_entry) + primary_rebase;
-      if (IsValidOffset(ep) && IsOffsetExecutable(ep)) {
-        m_entry = ep;
-        if (!GetSymbolByAddress(m_entry)) {
-          DefineAutoSymbol(new Symbol(FunctionSymbol, "_start", m_entry));
-        }
-        AddEntryPointForAnalysis(plat, m_entry);
-      }
-    }
-    if (m_entry == 0) {
-      if (auto sym = GetSymbolByRawName("module_start")) {
-        m_entry = sym->GetAddress();
-      }
-    }
-    if (m_entry != 0) StoreMetadata("ps2psp.entry", new Metadata(m_entry));
-
-    return true;
-  }
+  bool Init() override { return populate_psp_view(this, false, m_entry); }
 
   bool PerformIsExecutable() const override { return true; }
   uint64_t PerformGetEntryPoint() const override { return m_entry; }
@@ -610,12 +401,218 @@ class PspBinaryViewType final : public BinaryViewType {
   PspBinaryViewType() : BinaryViewType("PSP", "PSP") {}
 
   Ref<BinaryView> Create(BinaryView* data) override { return new PspBinaryView(data); }
-  Ref<BinaryView> Parse(BinaryView* data) override { return new PspBinaryView(data); }
 
   bool IsTypeValidForData(BinaryView* data) override { return is_psp_elf(data); }
 };
 
 }  // namespace
+
+bool populate_psp_view(BinaryView* view, bool clear_existing, uint64_t& out_entry) {
+  if (!view) return false;
+  const bool backed = view->GetFile() && view->GetFile()->IsBackedByDatabase(view->GetTypeName());
+  Ref<BinaryView> raw = view->GetParentView();
+  if (!raw) return false;
+
+  Elf32Image elf;
+  if (!parse_elf32(raw, elf, !backed)) return false;
+
+  Ref<Architecture> arch = Architecture::GetByName("psp-allegrex");
+  Ref<Platform> plat = Platform::GetByName("psp-allegrex");
+  if (!arch || !plat) return false;
+
+  if (!clear_existing) {
+    view->SetDefaultArchitecture(arch);
+    view->SetDefaultPlatform(plat);
+  } else {
+    clear_auto_segments_and_sections(view);
+  }
+
+  bool is_kernel = false;
+  SceModuleInfoData mod = locate_modinfo(raw, elf, is_kernel);
+  const bool is_prx = (elf.ehdr.e_type == kElfEtScePrx);
+
+  uint32_t prx_base = 0;
+  if (is_prx) {
+    const uint32_t align = (!elf.phdrs.empty() && elf.phdrs[0].p_align > 0x100u &&
+                            (elf.phdrs[0].p_align & (elf.phdrs[0].p_align - 1u)) == 0)
+                               ? elf.phdrs[0].p_align
+                               : 0x100u;
+    prx_base = align_up_u32(is_kernel ? kPspKernelDefaultBase : kPspUserDefaultBase, align);
+  }
+
+  std::vector<LoadedSeg> segs;
+  uint32_t next_vaddr = prx_base;
+  for (size_t pi = 0; pi < elf.phdrs.size(); ++pi) {
+    const auto& ph = elf.phdrs[pi];
+    if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
+    LoadedSeg ls;
+    ls.phdr_index = pi;
+    ls.orig_vaddr = ph.p_vaddr;
+    if (is_prx) {
+      const uint32_t align = (ph.p_align > 1 && (ph.p_align & (ph.p_align - 1u)) == 0) ? ph.p_align : 16u;
+      ls.mapped_vaddr = (segs.empty() ? prx_base : align_up_u32(next_vaddr, align));
+      if (segs.empty()) {
+        ls.mapped_vaddr = prx_base + ph.p_vaddr;
+      }
+      next_vaddr = ls.mapped_vaddr + ph.p_memsz;
+    } else {
+      ls.mapped_vaddr = ph.p_vaddr;
+    }
+    ls.filesz = ph.p_filesz;
+    ls.memsz = ph.p_memsz;
+    if (ph.p_filesz > 0) {
+      DataBuffer fbuf = raw->ReadBuffer(ph.p_offset, ph.p_filesz);
+      ls.data.assign(static_cast<const uint8_t*>(fbuf.GetData()),
+                     static_cast<const uint8_t*>(fbuf.GetData()) + fbuf.GetLength());
+      if (ls.data.size() < ph.p_filesz) ls.data.resize(ph.p_filesz, 0);
+    }
+    segs.push_back(std::move(ls));
+  }
+  if (segs.empty()) return false;
+
+  const uint32_t primary_rebase = segs[0].mapped_vaddr - segs[0].orig_vaddr;
+
+  if (is_prx) {
+    bool applied_sec_relA = false;
+    for (const auto& sh : elf.shdrs) {
+      if (sh.sh_type != kShtPspRel1 || sh.sh_size < 8) continue;
+      if (sh.sh_info < elf.shdrs.size() && !(elf.shdrs[sh.sh_info].sh_flags & kShfAlloc)) continue;
+      if (sh.sh_offset <= raw->GetLength() && sh.sh_size <= raw->GetLength() - sh.sh_offset) {
+        DataBuffer rbuf = raw->ReadBuffer(sh.sh_offset, sh.sh_size);
+        apply_psp_type_a(static_cast<const uint8_t*>(rbuf.GetData()), rbuf.GetLength(), segs);
+        applied_sec_relA = true;
+      }
+    }
+    const bool is_reboot_core = (mod.mod_name == "sceSystemMemoryManager" || mod.mod_name == "sceModuleManager" ||
+                                 mod.mod_name == "sceLoaderCore");
+    for (size_t pi = 0; pi < elf.phdrs.size(); ++pi) {
+      const auto& ph = elf.phdrs[pi];
+      if (ph.p_type == kPtPspRel1 && !applied_sec_relA && ph.p_filesz >= 8 &&
+          ph.p_offset <= raw->GetLength() && ph.p_filesz <= raw->GetLength() - ph.p_offset) {
+        DataBuffer rbuf = raw->ReadBuffer(ph.p_offset, ph.p_filesz);
+        apply_psp_type_a(static_cast<const uint8_t*>(rbuf.GetData()), rbuf.GetLength(), segs);
+      } else if (ph.p_type == kPtPspRel2 && ph.p_filesz >= 6 &&
+                 ph.p_offset <= raw->GetLength() && ph.p_filesz <= raw->GetLength() - ph.p_offset) {
+        DataBuffer rbuf = raw->ReadBuffer(ph.p_offset, ph.p_filesz);
+        apply_psp_type_b(static_cast<const uint8_t*>(rbuf.GetData()), rbuf.GetLength(), pi, is_reboot_core, segs);
+      }
+    }
+  }
+
+  std::vector<AddrRange> ro_ranges;
+  for (const auto& sh : elf.shdrs) {
+    if (sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
+    const bool is_ro = sh.name.rfind(".rodata", 0) == 0 || sh.name.rfind(".lib.ent", 0) == 0 ||
+                       sh.name.rfind(".lib.stub", 0) == 0 || !(sh.sh_flags & (kShfWrite | kShfExecinstr));
+    if (is_ro) {
+      const uint64_t s = static_cast<uint64_t>(sh.sh_addr) + primary_rebase;
+      ro_ranges.push_back({s, s + sh.sh_size});
+    }
+  }
+
+  // Always rebuild segments, sections, and hardware regions (required on .bndb reopen too!).
+  for (size_t i = 0; i < segs.size(); ++i) {
+    const auto& ph = elf.phdrs[segs[i].phdr_index];
+    map_pt_load_splitting_ro(view, ph, segs[i].mapped_vaddr, ro_ranges, "psp_seg" + std::to_string(i),
+                             is_prx ? &segs[i].data : nullptr);
+  }
+
+  bool has_nonzero_bss_sec = false;
+  for (const auto& sh : elf.shdrs) {
+    if (sh.name.empty() || sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
+    const uint64_t s = static_cast<uint64_t>(sh.sh_addr) + primary_rebase;
+    BNSectionSemantics sem = ReadOnlyDataSectionSemantics;
+    if (sh.sh_flags & kShfExecinstr) sem = ReadOnlyCodeSectionSemantics;
+    else if ((sh.sh_flags & kShfWrite) || sh.sh_type == kShtNobits) sem = ReadWriteDataSectionSemantics;
+    if (sh.name == ".bss" || sh.sh_type == kShtNobits) has_nonzero_bss_sec = true;
+    view->AddAutoSection(sh.name, s, sh.sh_size, sem);
+  }
+  if (!has_nonzero_bss_sec) {
+    for (const auto& ls : segs) {
+      if (ls.memsz > ls.filesz) {
+        view->AddAutoSection(".bss", static_cast<uint64_t>(ls.mapped_vaddr) + ls.filesz, ls.memsz - ls.filesz,
+                             ReadWriteDataSectionSemantics);
+      }
+    }
+  }
+
+  add_unbacked_region_if_free(view, "PSP_SCRATCHPAD", 0x00010000, 0x4000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "PSP_VRAM", 0x04000000, 0x200000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "PSP_MMIO_SYS", 0xBC100000, 0x600000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "PSP_MMIO_GE", 0xBD400000, 0x1000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "PSP_MMIO_KIRK", 0xBDE00000, 0x1000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "PSP_MMIO_IO", 0xBE000000, 0x750000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+
+  out_entry = (elf.ehdr.e_entry != 0) ? (static_cast<uint64_t>(elf.ehdr.e_entry) + primary_rebase) : 0;
+  if (backed) {
+    if (auto md = view->QueryMetadata("ps2psp.entry"); md && md->IsUnsignedInteger()) {
+      out_entry = md->GetUnsignedInteger();
+    }
+    return true;
+  }
+
+  data::apply_mmio_table(view, data::psp_mmio_begin(), data::psp_mmio_end());
+
+  uint64_t modinfo_vaddr = 0;
+  if (mod.valid) {
+    if (const auto* msh = elf.find_section(".rodata.sceModuleInfo"); msh && msh->sh_addr != 0) {
+      modinfo_vaddr = static_cast<uint64_t>(msh->sh_addr) + primary_rebase;
+    } else {
+      uint64_t orig_v = 0;
+      if (elf.file_off_to_vaddr(mod.file_offset, orig_v)) {
+        modinfo_vaddr = orig_v + primary_rebase;
+      }
+    }
+  }
+
+  if (modinfo_vaddr != 0 && view->IsValidOffset(modinfo_vaddr)) {
+    view->StoreMetadata("ps2psp.modinfo_addr", new Metadata(modinfo_vaddr));
+    uint8_t mb[52];
+    if (view->Read(mb, modinfo_vaddr, 52) == 52) {
+      uint32_t gp = rd_u32_le(mb + 0x20);
+      if (gp != 0) {
+        if (is_prx && gp < prx_base && view->IsValidOffset(static_cast<uint64_t>(gp) + primary_rebase)) {
+          gp += primary_rebase;
+        }
+        view->StoreMetadata("ps2psp.gp", new Metadata(static_cast<uint64_t>(gp)));
+      }
+    }
+    if (!mod.mod_name.empty()) {
+      view->StoreMetadata("ps2psp.psp_module_name", new Metadata(mod.mod_name));
+    }
+    resolve_psp_module_tables(view, plat, modinfo_vaddr);
+  }
+
+  import_elf_symbols(view, plat, elf, primary_rebase);
+
+  if (out_entry != 0 && view->IsValidOffset(out_entry) && view->IsOffsetExecutable(out_entry)) {
+    if (!view->GetSymbolByAddress(out_entry)) {
+      view->DefineAutoSymbol(new Symbol(FunctionSymbol, "_start", out_entry));
+    }
+    view->AddEntryPointForAnalysis(plat, out_entry);
+  } else {
+    out_entry = 0;
+  }
+  if (out_entry == 0) {
+    if (auto sym = view->GetSymbolByRawName("module_start")) {
+      out_entry = sym->GetAddress();
+    }
+  }
+  if (out_entry != 0) view->StoreMetadata("ps2psp.entry", new Metadata(out_entry));
+  return true;
+}
 
 void resolve_psp_module_tables(BinaryView* view, Platform* plat, uint64_t modinfo_addr) {
   if (!view || !plat || modinfo_addr == 0 || !view->IsValidOffset(modinfo_addr)) return;
@@ -630,7 +627,11 @@ void resolve_psp_module_tables(BinaryView* view, Platform* plat, uint64_t modinf
   view->DefineAutoSymbol(new Symbol(DataSymbol, "module_info", modinfo_addr));
   if (sdk_tl) {
     if (Ref<Type> mi_ty = sdk_tl->GetNamedType(QualifiedName("SceModuleInfo"))) {
-      view->DefineDataVariable(modinfo_addr, Confidence<Ref<Type>>(mi_ty, BN_DEFAULT_CONFIDENCE));
+      QualifiedName qn("SceModuleInfo");
+      if (!view->GetTypeByName(qn)) {
+        view->DefineType(Type::GenerateAutoTypeId("ps2psp", qn), qn, mi_ty);
+      }
+      view->DefineDataVariable(modinfo_addr, Confidence<Ref<Type>>(Type::NamedType(view, qn), BN_DEFAULT_CONFIDENCE));
     }
   }
 
@@ -688,7 +689,7 @@ void resolve_psp_module_tables(BinaryView* view, Platform* plat, uint64_t modinf
             if (i < fcount && view->IsOffsetExecutable(target)) {
               view->DefineAutoSymbol(new Symbol(FunctionSymbol, sym_name, target));
               Ref<Type> fty = sdk_tl ? sdk_tl->GetNamedObject(QualifiedName(sym_name)) : nullptr;
-              Ref<Function> fn = view->AddFunctionForAnalysis(plat, target, true, fty);
+              Ref<Function> fn = view->AddFunctionForAnalysis(plat, target, false, fty);
               if (!fn) fn = view->GetAnalysisFunction(plat, target);
               if (fn && fty) fn->SetAutoType(fty);
             } else {
@@ -745,7 +746,7 @@ void resolve_psp_module_tables(BinaryView* view, Platform* plat, uint64_t modinf
             const auto* pe = data::lookup_psp_proto(sym_name);
             const bool is_noreturn = (pe && pe->noreturn) || (fty && !fty->CanReturn().GetValue());
 
-            Ref<Function> fn = view->AddFunctionForAnalysis(plat, stub_addr, true, fty);
+            Ref<Function> fn = view->AddFunctionForAnalysis(plat, stub_addr, false, fty);
             if (!fn) fn = view->GetAnalysisFunction(plat, stub_addr);
             if (fn) {
               if (fty) {

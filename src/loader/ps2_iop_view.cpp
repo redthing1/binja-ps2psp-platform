@@ -211,129 +211,7 @@ class Ps2IopBinaryView final : public BinaryView {
  public:
   explicit Ps2IopBinaryView(BinaryView* data) : BinaryView("PS2 IOP IRX", data->GetFile(), data) {}
 
-  bool Init() override {
-    if (GetFile() && GetFile()->IsBackedByDatabase()) {
-      if (auto md = QueryMetadata("ps2psp.entry"); md && md->IsUnsignedInteger()) {
-        m_entry = md->GetUnsignedInteger();
-      }
-      return true;
-    }
-
-    Ref<BinaryView> raw = GetParentView();
-    Elf32Image elf;
-    if (!parse_elf32(raw, elf, true)) return false;
-
-    Ref<Architecture> arch = Architecture::GetByName("ps2-iop");
-    Ref<Platform> plat = Platform::GetByName("ps2-iop");
-    if (!arch || !plat) return false;
-
-    SetDefaultArchitecture(arch);
-    SetDefaultPlatform(plat);
-
-    const IopModInfo mod = parse_iopmod(raw, elf);
-    const Elf32Phdr* load = elf.find_phdr(kPtLoad);
-    if (!load || load->p_memsz == 0) return false;
-
-    // Rebase relocatable IRX (p_vaddr == 0) cleanly to 0x00010000 so NULL pointers remain distinct.
-    const uint32_t base = (load->p_vaddr == 0) ? 0x00010000u : load->p_vaddr;
-    const uint32_t rebase = base - load->p_vaddr;
-
-    std::vector<uint8_t> image;
-    if (load->p_filesz > 0) {
-      DataBuffer fbuf = raw->ReadBuffer(load->p_offset, load->p_filesz);
-      image.assign(static_cast<const uint8_t*>(fbuf.GetData()),
-                   static_cast<const uint8_t*>(fbuf.GetData()) + fbuf.GetLength());
-      if (image.size() < load->p_filesz) image.resize(load->p_filesz, 0);
-      apply_irx_relocations(raw, elf, base, load->p_vaddr, image);
-    }
-
-    // Collect read-only section ranges (.rodata*, .lit4, .lit8) so switch tables resolve cleanly.
-    std::vector<AddrRange> ro_ranges;
-    for (const auto& sh : elf.shdrs) {
-      if (sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
-      if (sh.name.rfind(".rodata", 0) == 0 || !(sh.sh_flags & (kShfWrite | kShfExecinstr))) {
-        const uint64_t s = static_cast<uint64_t>(sh.sh_addr) + rebase;
-        ro_ranges.push_back({s, s + sh.sh_size});
-      }
-    }
-
-    map_pt_load_splitting_ro(this, *load, base, ro_ranges, "iop_seg0", &image);
-
-    // Create sections (from ELF shdrs if available, otherwise synthesize from .iopmod sizes)
-    bool created_sections = false;
-    for (const auto& sh : elf.shdrs) {
-      if (sh.name.empty() || sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
-      const uint64_t s = static_cast<uint64_t>(sh.sh_addr) + rebase;
-      BNSectionSemantics sem = ReadOnlyDataSectionSemantics;
-      if (sh.sh_flags & kShfExecinstr) sem = ReadOnlyCodeSectionSemantics;
-      else if ((sh.sh_flags & kShfWrite) || sh.sh_type == kShtNobits) sem = ReadWriteDataSectionSemantics;
-      AddAutoSection(sh.name, s, sh.sh_size, sem);
-      created_sections = true;
-    }
-    if (!created_sections && mod.valid) {
-      uint64_t cur = base;
-      if (mod.text_size > 0) {
-        AddAutoSection(".text", cur, mod.text_size, ReadOnlyCodeSectionSemantics);
-        cur += mod.text_size;
-      }
-      if (mod.data_size > 0) {
-        AddAutoSection(".data", cur, mod.data_size, ReadWriteDataSectionSemantics);
-        cur += mod.data_size;
-      }
-      if (mod.bss_size > 0) {
-        AddAutoSection(".bss", cur, mod.bss_size, ReadWriteDataSectionSemantics);
-      }
-    }
-
-    // Seed metadata (_gp, module name/version)
-    if (mod.valid) {
-      if (mod.gp != 0 && mod.gp != 0xFFFFFFFFu) {
-        StoreMetadata("ps2psp.gp", new Metadata(static_cast<uint64_t>(base + mod.gp)));
-      }
-      if (!mod.modname.empty()) {
-        StoreMetadata("ps2psp.iop_module_name", new Metadata(mod.modname));
-      }
-      StoreMetadata("ps2psp.iop_module_version", new Metadata(static_cast<uint64_t>(mod.version)));
-    }
-
-    // Map IOP MMIO regions and define hardware symbols
-    add_unbacked_region_if_free(this, "IOP_SIF", 0x1D000000, 0x100,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "IOP_CDVD", 0x1F402000, 0x100,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "IOP_IO", 0x1F801000, 0x8000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "IOP_SPU2", 0x1F900000, 0x1000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "IOP_CACHE", 0xFFFE0100, 0x100,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    data::apply_mmio_table(this, data::ps2_iop_mmio_begin(), data::ps2_iop_mmio_end());
-
-    // Import ELF symbols if unstripped
-    import_elf_symbols(this, plat, elf, rebase);
-
-    // Entry point from .iopmod (or e_entry)
-    if (mod.valid && mod.entry != 0xFFFFFFFFu) {
-      m_entry = static_cast<uint64_t>(base) + mod.entry;
-    } else if (elf.ehdr.e_entry != 0) {
-      m_entry = static_cast<uint64_t>(elf.ehdr.e_entry) + rebase;
-    }
-    if (m_entry != 0 && IsValidOffset(m_entry)) {
-      StoreMetadata("ps2psp.entry", new Metadata(m_entry));
-      DefineAutoSymbol(new Symbol(FunctionSymbol, "_start", m_entry));
-      AddEntryPointForAnalysis(plat, m_entry);
-    }
-
-    // Immediately resolve all 0x41E00000 import tables & 0x41C00000 export tables!
-    resolve_iop_irx_tables(this, plat);
-
-    return true;
-  }
+  bool Init() override { return populate_ps2_iop_view(this, false, m_entry); }
 
   bool PerformIsExecutable() const override { return true; }
   uint64_t PerformGetEntryPoint() const override { return m_entry; }
@@ -346,12 +224,133 @@ class Ps2IopBinaryViewType final : public BinaryViewType {
   Ps2IopBinaryViewType() : BinaryViewType("PS2 IOP IRX", "PS2 IOP IRX") {}
 
   Ref<BinaryView> Create(BinaryView* data) override { return new Ps2IopBinaryView(data); }
-  Ref<BinaryView> Parse(BinaryView* data) override { return new Ps2IopBinaryView(data); }
 
   bool IsTypeValidForData(BinaryView* data) override { return is_ps2_iop_irx(data); }
 };
 
 }  // namespace
+
+bool populate_ps2_iop_view(BinaryView* view, bool clear_existing, uint64_t& out_entry) {
+  if (!view) return false;
+  const bool backed = view->GetFile() && view->GetFile()->IsBackedByDatabase(view->GetTypeName());
+  Ref<BinaryView> raw = view->GetParentView();
+  if (!raw) return false;
+
+  Elf32Image elf;
+  if (!parse_elf32(raw, elf, !backed)) return false;
+
+  Ref<Architecture> arch = Architecture::GetByName("ps2-iop");
+  Ref<Platform> plat = Platform::GetByName("ps2-iop");
+  if (!arch || !plat) return false;
+
+  if (!clear_existing) {
+    view->SetDefaultArchitecture(arch);
+    view->SetDefaultPlatform(plat);
+  } else {
+    clear_auto_segments_and_sections(view);
+  }
+
+  const IopModInfo mod = parse_iopmod(raw, elf);
+  const Elf32Phdr* load = elf.find_phdr(kPtLoad);
+  if (!load || load->p_memsz == 0) return false;
+
+  // Rebase relocatable IRX (p_vaddr == 0) cleanly to 0x00010000 so NULL pointers remain distinct.
+  const uint32_t base = (load->p_vaddr == 0) ? 0x00010000u : load->p_vaddr;
+  const uint32_t rebase = base - load->p_vaddr;
+
+  std::vector<uint8_t> image;
+  if (load->p_filesz > 0) {
+    DataBuffer fbuf = raw->ReadBuffer(load->p_offset, load->p_filesz);
+    image.assign(static_cast<const uint8_t*>(fbuf.GetData()),
+                 static_cast<const uint8_t*>(fbuf.GetData()) + fbuf.GetLength());
+    if (image.size() < load->p_filesz) image.resize(load->p_filesz, 0);
+    apply_irx_relocations(raw, elf, base, load->p_vaddr, image);
+  }
+
+  // Collect read-only section ranges (.rodata*, .lit4, .lit8) so switch tables resolve cleanly.
+  std::vector<AddrRange> ro_ranges;
+  for (const auto& sh : elf.shdrs) {
+    if (sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
+    if (sh.name.rfind(".rodata", 0) == 0 || !(sh.sh_flags & (kShfWrite | kShfExecinstr))) {
+      const uint64_t s = static_cast<uint64_t>(sh.sh_addr) + rebase;
+      ro_ranges.push_back({s, s + sh.sh_size});
+    }
+  }
+
+  // Always rebuild relocated MemoryMap regions, sections, and MMIO segments (required on .bndb reopen too!).
+  map_pt_load_splitting_ro(view, *load, base, ro_ranges, "iop_seg0", &image);
+
+  bool created_sections = false;
+  for (const auto& sh : elf.shdrs) {
+    if (sh.name.empty() || sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
+    const uint64_t s = static_cast<uint64_t>(sh.sh_addr) + rebase;
+    BNSectionSemantics sem = ReadOnlyDataSectionSemantics;
+    if (sh.sh_flags & kShfExecinstr) sem = ReadOnlyCodeSectionSemantics;
+    else if ((sh.sh_flags & kShfWrite) || sh.sh_type == kShtNobits) sem = ReadWriteDataSectionSemantics;
+    view->AddAutoSection(sh.name, s, sh.sh_size, sem);
+    created_sections = true;
+  }
+  if (!created_sections && mod.valid) {
+    uint64_t cur = base;
+    if (mod.text_size > 0) {
+      view->AddAutoSection(".text", cur, mod.text_size, ReadOnlyCodeSectionSemantics);
+      cur += mod.text_size;
+    }
+    if (mod.data_size > 0) {
+      view->AddAutoSection(".data", cur, mod.data_size, ReadWriteDataSectionSemantics);
+      cur += mod.data_size;
+    }
+    if (mod.bss_size > 0) {
+      view->AddAutoSection(".bss", cur, mod.bss_size, ReadWriteDataSectionSemantics);
+    }
+  }
+
+  add_unbacked_region_if_free(view, "IOP_SIF", 0x1D000000, 0x100,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "IOP_CDVD", 0x1F402000, 0x100,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "IOP_IO", 0x1F801000, 0x8000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "IOP_SPU2", 0x1F900000, 0x1000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "IOP_CACHE", 0xFFFE0100, 0x100,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+
+  out_entry = 0;
+  if (mod.valid && mod.entry != 0xFFFFFFFFu) {
+    out_entry = static_cast<uint64_t>(base) + mod.entry;
+  } else if (elf.ehdr.e_entry != 0) {
+    out_entry = static_cast<uint64_t>(elf.ehdr.e_entry) + rebase;
+  }
+  if (backed) return true;
+
+  if (mod.valid) {
+    if (mod.gp != 0 && mod.gp != 0xFFFFFFFFu) {
+      view->StoreMetadata("ps2psp.gp", new Metadata(static_cast<uint64_t>(base + mod.gp)));
+    }
+    if (!mod.modname.empty()) {
+      view->StoreMetadata("ps2psp.iop_module_name", new Metadata(mod.modname));
+    }
+    view->StoreMetadata("ps2psp.iop_module_version", new Metadata(static_cast<uint64_t>(mod.version)));
+  }
+
+  data::apply_mmio_table(view, data::ps2_iop_mmio_begin(), data::ps2_iop_mmio_end());
+  import_elf_symbols(view, plat, elf, rebase);
+
+  if (out_entry != 0 && view->IsValidOffset(out_entry)) {
+    view->StoreMetadata("ps2psp.entry", new Metadata(out_entry));
+    view->DefineAutoSymbol(new Symbol(FunctionSymbol, "_start", out_entry));
+    view->AddEntryPointForAnalysis(plat, out_entry);
+  }
+
+  resolve_iop_irx_tables(view, plat);
+  return true;
+}
 
 void resolve_iop_irx_tables(BinaryView* view, Platform* plat) {
   if (!view || !plat) return;
@@ -360,7 +359,16 @@ void resolve_iop_irx_tables(BinaryView* view, Platform* plat) {
   Ref<TypeLibrary> sdk_tl;
   auto libs = plat->GetTypeLibrariesByName("ps2-iop-sdk");
   if (!libs.empty()) sdk_tl = libs[0];
-  Ref<Type> lib_hdr_ty = sdk_tl ? sdk_tl->GetNamedType(QualifiedName("iop_library_t")) : nullptr;
+  Ref<Type> lib_hdr_ty;
+  if (sdk_tl) {
+    if (Ref<Type> raw_ty = sdk_tl->GetNamedType(QualifiedName("iop_library_t"))) {
+      QualifiedName qn("iop_library_t");
+      if (!view->GetTypeByName(qn)) {
+        view->DefineType(Type::GenerateAutoTypeId("ps2psp", qn), qn, raw_ty);
+      }
+      lib_hdr_ty = Type::NamedType(view, qn);
+    }
+  }
 
   for (const auto& seg : view->GetSegments()) {
     const uint64_t seg_len = seg->GetLength();
@@ -408,7 +416,7 @@ void resolve_iop_irx_tables(BinaryView* view, Platform* plat) {
           Ref<Symbol> sym = new Symbol(ImportedFunctionSymbol, fname, stub_addr);
           view->DefineAutoSymbol(sym);
           Ref<Type> fty = sdk_tl ? sdk_tl->GetNamedObject(QualifiedName(fname)) : nullptr;
-          Ref<Function> fn = view->AddFunctionForAnalysis(plat, stub_addr, true, fty);
+          Ref<Function> fn = view->AddFunctionForAnalysis(plat, stub_addr, false, fty);
           if (!fn) fn = view->GetAnalysisFunction(plat, stub_addr);
           if (fn && fty) fn->ApplyImportedTypes(sym, fty);
         }
@@ -442,7 +450,7 @@ void resolve_iop_irx_tables(BinaryView* view, Platform* plat) {
               view->DefineAutoSymbol(new Symbol(FunctionSymbol, ename, fptr));
             }
             Ref<Type> fty = sdk_tl ? sdk_tl->GetNamedObject(QualifiedName(ename)) : nullptr;
-            Ref<Function> fn = view->AddFunctionForAnalysis(plat, fptr, true, fty);
+            Ref<Function> fn = view->AddFunctionForAnalysis(plat, fptr, false, fty);
             if (!fn) fn = view->GetAnalysisFunction(plat, fptr);
             if (fn && fty) fn->SetAutoType(fty);
           }

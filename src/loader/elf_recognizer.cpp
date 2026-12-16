@@ -1,6 +1,9 @@
 #include "loader/elf_recognizer.hpp"
 
 #include "loader/elf_common.hpp"
+#include "loader/ps2_ee_view.hpp"
+#include "loader/ps2_iop_view.hpp"
+#include "loader/psp_view.hpp"
 
 using namespace BinaryNinja;
 
@@ -11,7 +14,7 @@ void register_elf_recognizers() {
   if (!elf) return;
 
   // Register on EM_MIPS (8), LittleEndian — takes priority over stock arch_mips (altArchId 0x10008)
-  // when an analyst explicitly forces stock "ELF" view on a PS2 EE, PS2 IOP, or PSP binary.
+  // when a PS2 EE, PS2 IOP IRX, or PSP ELF/PRX is opened via BinaryNinja::Load (stock ELF view).
   elf->RegisterPlatformRecognizer(kElfEmMips, LittleEndian, [](BinaryView* view, Metadata*) -> Ref<Platform> {
     if (!view) return nullptr;
     Ref<BinaryView> raw = view->GetParentView();
@@ -36,6 +39,24 @@ void register_elf_recognizers() {
       if (img.find_section(".rodata.sceModuleInfo")) return Platform::GetByName("psp-allegrex");
     }
     return nullptr;
+  });
+
+  // Finalize stock "ELF" views recognized as ps2-ee / ps2-iop / psp-allegrex so plain bn.load(path)
+  // gets 100% parity with our dedicated BinaryViewTypes (PRX/IRX relocs, RO splitting, .vutext guard,
+  // _gp, Scratchpad/VRAM/MMIO, NID/IOP/DVP tables, and .bndb persistence).
+  BinaryViewType::RegisterBinaryViewFinalizationEvent([](BinaryView* view) {
+    if (!view || view->GetTypeName() != "ELF") return;
+    Ref<Platform> plat = view->GetDefaultPlatform();
+    if (!plat) return;
+    const std::string pname = plat->GetName();
+    uint64_t entry = 0;
+    if (pname == "ps2-ee") {
+      populate_ps2_ee_view(view, true, entry);
+    } else if (pname == "ps2-iop") {
+      populate_ps2_iop_view(view, true, entry);
+    } else if (pname == "psp-allegrex") {
+      populate_psp_view(view, true, entry);
+    }
   });
 }
 

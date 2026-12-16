@@ -52,12 +52,7 @@ class Ps2VuBinaryView final : public BinaryView {
   explicit Ps2VuBinaryView(BinaryView* data) : BinaryView("PS2 VU", data->GetFile(), data) {}
 
   bool Init() override {
-    if (GetFile() && GetFile()->IsBackedByDatabase()) {
-      if (auto md = QueryMetadata("ps2psp.entry"); md && md->IsUnsignedInteger()) {
-        m_entry = md->GetUnsignedInteger();
-      }
-      return true;
-    }
+    const bool backed = GetFile() && GetFile()->IsBackedByDatabase(GetTypeName());
 
     Ref<BinaryView> raw = GetParentView();
     Ps2VuHeader hdr;
@@ -72,24 +67,25 @@ class Ps2VuBinaryView final : public BinaryView {
 
     const uint64_t data_base = (hdr.unit == 0) ? 0x11004000ull : 0x1100C000ull;
     const uint64_t data_max = (hdr.unit == 0) ? 0x1000ull : 0x4000ull;
-    StoreMetadata("ps2psp.vu_unit", new Metadata(static_cast<uint64_t>(hdr.unit)));
-    StoreMetadata("ps2psp.vu_data_base", new Metadata(data_base));
 
-    // Map VU microcode segment
+    // Always map VU microcode & data segments (required on .bndb reopen too!)
     AddAutoSegment(hdr.code_vma, hdr.code_size, 32, hdr.code_size,
                    SegmentReadable | SegmentExecutable | SegmentContainsCode);
     AddAutoSection(hdr.unit == 0 ? ".vu0text" : ".vu1text", hdr.code_vma, hdr.code_size, ReadOnlyCodeSectionSemantics);
 
-    // Map VU data memory (backed by initial data if present, zero-filled remainder up to unit mem size)
     const uint64_t backed_data = std::min<uint64_t>(hdr.data_size, data_max);
     AddAutoSegment(data_base, data_max, backed_data ? (32ull + hdr.code_size) : 0, backed_data,
                    SegmentReadable | SegmentWritable | SegmentContainsData);
     AddAutoSection(hdr.unit == 0 ? ".vu0data" : ".vu1data", data_base, data_max, ReadWriteDataSectionSemantics);
 
     m_entry = hdr.code_vma;
-    StoreMetadata("ps2psp.entry", new Metadata(m_entry));
-    DefineAutoSymbol(new Symbol(FunctionSymbol, "vu_main", hdr.code_vma));
-    AddEntryPointForAnalysis(plat, hdr.code_vma);
+    if (!backed) {
+      StoreMetadata("ps2psp.vu_unit", new Metadata(static_cast<uint64_t>(hdr.unit)));
+      StoreMetadata("ps2psp.vu_data_base", new Metadata(data_base));
+      StoreMetadata("ps2psp.entry", new Metadata(m_entry));
+      DefineAutoSymbol(new Symbol(FunctionSymbol, "vu_main", hdr.code_vma));
+      AddEntryPointForAnalysis(plat, hdr.code_vma);
+    }
     return true;
   }
 
@@ -104,7 +100,6 @@ class Ps2VuBinaryViewType final : public BinaryViewType {
   Ps2VuBinaryViewType() : BinaryViewType("PS2 VU", "PS2 VU") {}
 
   Ref<BinaryView> Create(BinaryView* data) override { return new Ps2VuBinaryView(data); }
-  Ref<BinaryView> Parse(BinaryView* data) override { return new Ps2VuBinaryView(data); }
 
   bool IsTypeValidForData(BinaryView* data) override {
     Ps2VuHeader hdr;

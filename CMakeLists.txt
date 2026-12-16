@@ -51,6 +51,13 @@ add_library(ps2psp_backend STATIC
   src/loader/ps2_vu_view.cpp
   src/loader/psp_view.cpp
   src/loader/elf_recognizer.cpp
+  src/analysis/ps2_ee_analysis.cpp
+  src/analysis/ps2_iop_analysis.cpp
+  src/analysis/psp_analysis.cpp
+  src/analysis/vu_analysis.cpp
+  src/analysis/workflows.cpp
+  src/render/psp_renderers.cpp
+  src/render/ps2_renderers.cpp
 )
 target_include_directories(ps2psp_backend PUBLIC src)
 target_link_libraries(ps2psp_backend PUBLIC binaryninjaapi ZLIB::ZLIB)
@@ -97,6 +104,8 @@ if(BUILD_TESTING)
     test/test_vfpu_context.cpp
     test/test_abi_syscalls.cpp
     test/test_loaders.cpp
+    test/test_renderers.cpp
+    test/test_persistence.cpp
     src/plugin.cpp
   )
   target_include_directories(ps2psp_platform_test PRIVATE test)

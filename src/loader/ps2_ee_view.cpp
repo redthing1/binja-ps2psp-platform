@@ -144,140 +144,7 @@ class Ps2EeBinaryView final : public BinaryView {
  public:
   explicit Ps2EeBinaryView(BinaryView* data) : BinaryView("PS2 EE", data->GetFile(), data) {}
 
-  bool Init() override {
-    if (GetFile() && GetFile()->IsBackedByDatabase()) {
-      if (auto md = QueryMetadata("ps2psp.entry"); md && md->IsUnsignedInteger()) {
-        m_entry = md->GetUnsignedInteger();
-      }
-      return true;
-    }
-
-    Ref<BinaryView> raw = GetParentView();
-    Elf32Image elf;
-    if (!parse_elf32(raw, elf, true)) return false;
-
-    Ref<Architecture> arch = Architecture::GetByName("ps2-r5900");
-    Ref<Platform> plat = Platform::GetByName("ps2-ee");
-    if (!arch || !plat) return false;
-
-    SetDefaultArchitecture(arch);
-    SetDefaultPlatform(plat);
-
-    // Detect N32 (modern ps2sdk EF_MIPS_ABI2 = 0x20) vs commercial Sony EABI64.
-    const bool is_n32 = (elf.ehdr.e_flags & 0x20u) != 0;
-    StoreMetadata("ps2psp.ee_abi", new Metadata(std::string(is_n32 ? "ps2-n32" : "ps2-eabi64")));
-
-    // Extract _gp from PT_MIPS_REGINFO (+20) -> .reginfo section (+20) -> _gp ELF symbol.
-    uint64_t gp_val = 0;
-    if (const auto* ri = elf.find_phdr(kPtMipsReginfo); ri && ri->p_filesz >= 24) {
-      uint8_t buf[24];
-      if (raw->Read(buf, ri->p_offset, 24) == 24) gp_val = rd_u32_le(buf + 20);
-    }
-    if (gp_val == 0) {
-      if (const auto* rsh = elf.find_section(".reginfo"); rsh && rsh->sh_size >= 24) {
-        uint8_t buf[24];
-        if (raw->Read(buf, rsh->sh_offset, 24) == 24) gp_val = rd_u32_le(buf + 20);
-      }
-    }
-    if (gp_val == 0) {
-      for (const auto& s : elf.syms) {
-        if (s.name == "_gp" && s.st_value != 0) {
-          gp_val = s.st_value;
-          break;
-        }
-      }
-    }
-    if (gp_val != 0) {
-      StoreMetadata("ps2psp.gp", new Metadata(gp_val));
-    }
-
-    // Collect read-only data & non-code VU section ranges so we split them out of RW PT_LOAD PHDRs!
-    std::vector<AddrRange> ro_ranges;
-    std::vector<AddrRange> non_code_ranges;
-    for (const auto& sh : elf.shdrs) {
-      if (sh.sh_size == 0 || sh.sh_addr == 0) continue;
-      if (is_ro_section_name(sh.name) || ((sh.sh_flags & kShfAlloc) && !(sh.sh_flags & (kShfWrite | kShfExecinstr)))) {
-        ro_ranges.push_back({sh.sh_addr, static_cast<uint64_t>(sh.sh_addr) + sh.sh_size});
-      }
-      if (is_vu_non_code_section(sh)) {
-        non_code_ranges.push_back({sh.sh_addr, static_cast<uint64_t>(sh.sh_addr) + sh.sh_size});
-      }
-    }
-
-    // Map all PT_LOAD segments (note: Metrowerks static-ELF reloc guard — NEVER apply relocs on ET_EXEC!)
-    size_t seg_idx = 0;
-    for (const auto& ph : elf.phdrs) {
-      if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
-      map_pt_load_splitting_ro(this, ph, ph.p_vaddr, ro_ranges, "ee_seg" + std::to_string(seg_idx++), nullptr);
-    }
-
-    // Add sections with exact semantics (ensuring .vutext is NEVER marked code!)
-    for (const auto& sh : elf.shdrs) {
-      if (sh.name.empty() || sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
-      BNSectionSemantics sem = DefaultSectionSemantics;
-      if (is_vu_non_code_section(sh) || is_ro_section_name(sh.name)) {
-        sem = ReadOnlyDataSectionSemantics;
-      } else if (sh.sh_flags & kShfExecinstr) {
-        sem = ReadOnlyCodeSectionSemantics;
-      } else if ((sh.sh_flags & kShfWrite) || sh.sh_type == kShtNobits) {
-        sem = ReadWriteDataSectionSemantics;
-      } else {
-        sem = ReadOnlyDataSectionSemantics;
-      }
-      AddAutoSection(sh.name, sh.sh_addr, sh.sh_size, sem);
-    }
-
-    // Map EE Scratchpad, MMIO, VU0/VU1, and GS Privileged registers where non-overlapping
-    add_unbacked_region_if_free(this, "EE_SCRATCHPAD", 0x70000000, 0x4000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "EE_MMIO", 0x10000000, 0x10000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "VU_MEM", 0x11000000, 0x10000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    add_unbacked_region_if_free(this, "GS_PRIV", 0x12000000, 0x2000,
-                                SegmentReadable | SegmentWritable | SegmentContainsData,
-                                ReadWriteDataSectionSemantics);
-    data::apply_mmio_table(this, data::ps2_ee_mmio_begin(), data::ps2_ee_mmio_end());
-
-    // Inventory DVP / MPG VU overlays into ps2psp.vu_overlays metadata + DataSymbols at each LMA!
-    const auto overlays = discover_vu_overlays(raw, elf);
-    if (!overlays.empty()) {
-      std::vector<Ref<Metadata>> md_list;
-      md_list.reserve(overlays.size());
-      for (const auto& ov : overlays) {
-        std::map<std::string, Ref<Metadata>> kv;
-        kv["name"] = new Metadata(ov.name);
-        kv["lma"] = new Metadata(static_cast<uint64_t>(ov.lma));
-        kv["vma"] = new Metadata(static_cast<uint64_t>(ov.vma));
-        kv["file_offset"] = new Metadata(ov.file_offset);
-        kv["size"] = new Metadata(static_cast<uint64_t>(ov.size));
-        kv["unit"] = new Metadata(static_cast<uint64_t>(ov.unit));
-        md_list.push_back(new Metadata(kv));
-        if (IsValidOffset(ov.lma)) {
-          DefineAutoSymbol(new Symbol(DataSymbol, "vu_overlay_" + ov.name, ov.lma));
-        }
-      }
-      StoreMetadata("ps2psp.vu_overlays", new Metadata(md_list));
-    }
-
-    // Import ELF symbols (excluding .vutext non-code ranges)
-    import_elf_symbols(this, plat, elf, 0, non_code_ranges);
-
-    // Entry point
-    m_entry = elf.ehdr.e_entry;
-    StoreMetadata("ps2psp.entry", new Metadata(m_entry));
-    if (m_entry != 0 && IsValidOffset(m_entry)) {
-      if (!GetSymbolByAddress(m_entry)) {
-        DefineAutoSymbol(new Symbol(FunctionSymbol, "_start", m_entry));
-      }
-      AddEntryPointForAnalysis(plat, m_entry);
-    }
-
-    return true;
-  }
+  bool Init() override { return populate_ps2_ee_view(this, false, m_entry); }
 
   bool PerformIsExecutable() const override { return true; }
   uint64_t PerformGetEntryPoint() const override { return m_entry; }
@@ -290,7 +157,6 @@ class Ps2EeBinaryViewType final : public BinaryViewType {
   Ps2EeBinaryViewType() : BinaryViewType("PS2 EE", "PS2 EE") {}
 
   Ref<BinaryView> Create(BinaryView* data) override { return new Ps2EeBinaryView(data); }
-  Ref<BinaryView> Parse(BinaryView* data) override { return new Ps2EeBinaryView(data); }
 
   bool IsTypeValidForData(BinaryView* data) override {
     Elf32Ehdr ehdr;
@@ -299,6 +165,141 @@ class Ps2EeBinaryViewType final : public BinaryViewType {
 };
 
 }  // namespace
+
+bool populate_ps2_ee_view(BinaryView* view, bool clear_existing, uint64_t& out_entry) {
+  if (!view) return false;
+  const bool backed = view->GetFile() && view->GetFile()->IsBackedByDatabase(view->GetTypeName());
+  Ref<BinaryView> raw = view->GetParentView();
+  if (!raw) return false;
+
+  Elf32Image elf;
+  if (!parse_elf32(raw, elf, !backed)) return false;
+
+  Ref<Architecture> arch = Architecture::GetByName("ps2-r5900");
+  Ref<Platform> plat = Platform::GetByName("ps2-ee");
+  if (!arch || !plat) return false;
+
+  if (!clear_existing) {
+    view->SetDefaultArchitecture(arch);
+    view->SetDefaultPlatform(plat);
+  } else {
+    clear_auto_segments_and_sections(view);
+  }
+
+  // Collect read-only data & non-code VU section ranges so we split them out of RW PT_LOAD PHDRs!
+  std::vector<AddrRange> ro_ranges;
+  std::vector<AddrRange> non_code_ranges;
+  for (const auto& sh : elf.shdrs) {
+    if (sh.sh_size == 0 || sh.sh_addr == 0) continue;
+    if (is_ro_section_name(sh.name) || ((sh.sh_flags & kShfAlloc) && !(sh.sh_flags & (kShfWrite | kShfExecinstr)))) {
+      ro_ranges.push_back({sh.sh_addr, static_cast<uint64_t>(sh.sh_addr) + sh.sh_size});
+    }
+    if (is_vu_non_code_section(sh)) {
+      non_code_ranges.push_back({sh.sh_addr, static_cast<uint64_t>(sh.sh_addr) + sh.sh_size});
+    }
+  }
+
+  // Always map PT_LOAD segments, sections, and hardware regions (required on .bndb reopen too!).
+  size_t seg_idx = 0;
+  for (const auto& ph : elf.phdrs) {
+    if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
+    map_pt_load_splitting_ro(view, ph, ph.p_vaddr, ro_ranges, "ee_seg" + std::to_string(seg_idx++), nullptr);
+  }
+
+  for (const auto& sh : elf.shdrs) {
+    if (sh.name.empty() || sh.sh_size == 0 || !(sh.sh_flags & kShfAlloc)) continue;
+    BNSectionSemantics sem = DefaultSectionSemantics;
+    if (is_vu_non_code_section(sh) || is_ro_section_name(sh.name)) {
+      sem = ReadOnlyDataSectionSemantics;
+    } else if (sh.sh_flags & kShfExecinstr) {
+      sem = ReadOnlyCodeSectionSemantics;
+    } else if ((sh.sh_flags & kShfWrite) || sh.sh_type == kShtNobits) {
+      sem = ReadWriteDataSectionSemantics;
+    } else {
+      sem = ReadOnlyDataSectionSemantics;
+    }
+    view->AddAutoSection(sh.name, sh.sh_addr, sh.sh_size, sem);
+  }
+
+  add_unbacked_region_if_free(view, "EE_SCRATCHPAD", 0x70000000, 0x4000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "EE_MMIO", 0x10000000, 0x10000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "VU_MEM", 0x11000000, 0x10000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+  add_unbacked_region_if_free(view, "GS_PRIV", 0x12000000, 0x2000,
+                              SegmentReadable | SegmentWritable | SegmentContainsData,
+                              ReadWriteDataSectionSemantics);
+
+  out_entry = elf.ehdr.e_entry;
+  if (backed) return true;
+
+  // Detect N32 (modern ps2sdk EF_MIPS_ABI2 = 0x20) vs commercial Sony EABI64.
+  const bool is_n32 = (elf.ehdr.e_flags & 0x20u) != 0;
+  view->StoreMetadata("ps2psp.ee_abi", new Metadata(std::string(is_n32 ? "ps2-n32" : "ps2-eabi64")));
+
+  // Extract _gp from PT_MIPS_REGINFO (+20) -> .reginfo section (+20) -> _gp ELF symbol.
+  uint64_t gp_val = 0;
+  if (const auto* ri = elf.find_phdr(kPtMipsReginfo); ri && ri->p_filesz >= 24) {
+    uint8_t buf[24];
+    if (raw->Read(buf, ri->p_offset, 24) == 24) gp_val = rd_u32_le(buf + 20);
+  }
+  if (gp_val == 0) {
+    if (const auto* rsh = elf.find_section(".reginfo"); rsh && rsh->sh_size >= 24) {
+      uint8_t buf[24];
+      if (raw->Read(buf, rsh->sh_offset, 24) == 24) gp_val = rd_u32_le(buf + 20);
+    }
+  }
+  if (gp_val == 0) {
+    for (const auto& s : elf.syms) {
+      if (s.name == "_gp" && s.st_value != 0) {
+        gp_val = s.st_value;
+        break;
+      }
+    }
+  }
+  if (gp_val != 0) {
+    view->StoreMetadata("ps2psp.gp", new Metadata(gp_val));
+  }
+
+  data::apply_mmio_table(view, data::ps2_ee_mmio_begin(), data::ps2_ee_mmio_end());
+
+  // Inventory DVP / MPG VU overlays into ps2psp.vu_overlays metadata + DataSymbols at each LMA!
+  const auto overlays = discover_vu_overlays(raw, elf);
+  if (!overlays.empty()) {
+    std::vector<Ref<Metadata>> md_list;
+    md_list.reserve(overlays.size());
+    for (const auto& ov : overlays) {
+      std::map<std::string, Ref<Metadata>> kv;
+      kv["name"] = new Metadata(ov.name);
+      kv["lma"] = new Metadata(static_cast<uint64_t>(ov.lma));
+      kv["vma"] = new Metadata(static_cast<uint64_t>(ov.vma));
+      kv["file_offset"] = new Metadata(ov.file_offset);
+      kv["size"] = new Metadata(static_cast<uint64_t>(ov.size));
+      kv["unit"] = new Metadata(static_cast<uint64_t>(ov.unit));
+      md_list.push_back(new Metadata(kv));
+      if (view->IsValidOffset(ov.lma)) {
+        view->DefineAutoSymbol(new Symbol(DataSymbol, "vu_overlay_" + ov.name, ov.lma));
+      }
+    }
+    view->StoreMetadata("ps2psp.vu_overlays", new Metadata(md_list));
+  }
+
+  // Import ELF symbols (excluding .vutext non-code ranges)
+  import_elf_symbols(view, plat, elf, 0, non_code_ranges);
+
+  view->StoreMetadata("ps2psp.entry", new Metadata(out_entry));
+  if (out_entry != 0 && view->IsValidOffset(out_entry)) {
+    if (!view->GetSymbolByAddress(out_entry)) {
+      view->DefineAutoSymbol(new Symbol(FunctionSymbol, "_start", out_entry));
+    }
+    view->AddEntryPointForAnalysis(plat, out_entry);
+  }
+  return true;
+}
 
 void register_ps2_ee_view() { BinaryViewType::Register(new Ps2EeBinaryViewType()); }
 

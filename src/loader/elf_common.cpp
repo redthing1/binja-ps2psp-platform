@@ -284,6 +284,18 @@ void add_unbacked_region_if_free(BinaryView* view, const std::string& sec_name, 
   }
 }
 
+void clear_auto_segments_and_sections(BinaryView* view) {
+  if (!view) return;
+  auto secs = view->GetSections();
+  for (const auto& sec : secs) {
+    if (sec) view->RemoveAutoSection(sec->GetName());
+  }
+  auto segs = view->GetSegments();
+  for (const auto& seg : segs) {
+    if (seg) view->RemoveAutoSegment(seg->GetStart(), seg->GetLength());
+  }
+}
+
 void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf, uint64_t rebase,
                         const std::vector<AddrRange>& non_code_ranges) {
   if (!view) return;

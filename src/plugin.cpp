@@ -1,5 +1,6 @@
 #include "abi/ps2_cc.hpp"
 #include "abi/psp_cc.hpp"
+#include "analysis/workflows.hpp"
 #include "binaryninjaapi.h"
 #include "loader/elf_recognizer.hpp"
 #include "loader/ps2_ee_view.hpp"
@@ -11,6 +12,8 @@
 #include "platform/ps2_iop.hpp"
 #include "platform/ps2_vu.hpp"
 #include "platform/psp.hpp"
+#include "render/ps2_renderers.hpp"
+#include "render/psp_renderers.hpp"
 #include "vu/vu_arch.hpp"
 
 using namespace BinaryNinja;
@@ -56,6 +59,14 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   ps2psp::loader::register_ps2_vu_view();
   ps2psp::loader::register_psp_view();
   ps2psp::loader::register_elf_recognizers();
+
+  // 5. Register HLIL ConstantRenderers, DataRenderers, and module analysis workflows
+  ps2psp::render::register_psp_renderers();
+  ps2psp::render::register_ps2_renderers();
+  if (!ps2psp::analysis::register_workflows()) {
+    LogError("PS2/PSP Platform failed to register analysis workflows.");
+    return false;
+  }
 
   return true;
 }

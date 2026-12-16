@@ -147,6 +147,9 @@ void map_pt_load_splitting_ro(BinaryNinja::BinaryView* view, const Elf32Phdr& ph
 void add_unbacked_region_if_free(BinaryNinja::BinaryView* view, const std::string& sec_name, uint64_t start,
                                  uint64_t length, uint32_t seg_flags, BNSectionSemantics semantics);
 
+// Remove all existing auto-segments and auto-sections (used when finalizing an ELF view cleanly).
+void clear_auto_segments_and_sections(BinaryNinja::BinaryView* view);
+
 // Import non-empty ELF STT_FUNC / STT_OBJECT symbols into `view`.
 void import_elf_symbols(BinaryNinja::BinaryView* view, BinaryNinja::Platform* plat, const Elf32Image& elf,
                         uint64_t rebase, const std::vector<AddrRange>& non_code_ranges = {});
