@@ -68,41 +68,125 @@ Ref<Type> resolve_callee_func_type(const HighLevelILInstruction& call_expr) {
   return nullptr;
 }
 
-bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected) {
-  if (!expr.function) return false;
-  auto t = expr.GetType().GetValue();
-  if (t && type_has_name(t, expected)) return true;
-  if (expr.operation == HLIL_VAR || expr.operation == HLIL_VAR_SSA) {
-    if (auto fn = expr.function->GetFunction()) {
+bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected, int depth = 0);
+
+bool ssa_var_has_type_name(HighLevelILFunction* ssa, Function* fn, const SSAVariable& sv, const char* expected,
+                           int depth) {
+  if (!ssa || !fn || depth > 4) return false;
+  if (auto vt = fn->GetVariableType(sv.var).GetValue(); vt && type_has_name(vt, expected)) return true;
+  const size_t def_idx = ssa->GetSSAVarDefinition(sv);
+  if (def_idx >= ssa->GetExprCount()) return false;
+  const auto def = ssa->GetExpr(def_idx);
+  switch (def.operation) {
+    case HLIL_VAR_INIT_SSA:
+      return expr_has_type_name(def.GetSourceExpr<HLIL_VAR_INIT_SSA>(), expected, depth + 1);
+    case HLIL_ASSIGN:
+      return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN>(), expected, depth + 1);
+    case HLIL_ASSIGN_MEM_SSA:
+      return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN_MEM_SSA>(), expected, depth + 1);
+    case HLIL_ASSIGN_UNPACK:
+      return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN_UNPACK>(), expected, depth + 1);
+    case HLIL_ASSIGN_UNPACK_MEM_SSA:
+      return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN_UNPACK_MEM_SSA>(), expected, depth + 1);
+    case HLIL_VAR_PHI: {
+      for (const auto& src_sv : def.GetSourceSSAVariables<HLIL_VAR_PHI>()) {
+        if (src_sv == sv) continue;
+        if (ssa_var_has_type_name(ssa, fn, src_sv, expected, depth + 1)) return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected, int depth) {
+  if (depth > 4 || !expr.function) return false;
+  if (auto t = expr.GetType().GetValue(); t && type_has_name(t, expected)) return true;
+
+  switch (expr.operation) {
+    case HLIL_SX:
+    case HLIL_ZX:
+    case HLIL_LOW_PART:
+      return expr_has_type_name(expr.GetSourceExpr(), expected, depth + 1);
+
+    case HLIL_CALL:
+    case HLIL_CALL_SSA:
+    case HLIL_TAILCALL: {
+      if (auto fty = resolve_callee_func_type(expr)) {
+        if (auto rt = fty->GetChildType().GetValue(); rt && type_has_name(rt, expected)) return true;
+      }
+      return false;
+    }
+
+    case HLIL_VAR:
+    case HLIL_VAR_SSA: {
+      auto fn = expr.function->GetFunction();
+      if (!fn) return false;
       const Variable var = (expr.operation == HLIL_VAR) ? expr.GetVariable<HLIL_VAR>()
                                                         : expr.GetSSAVariable<HLIL_VAR_SSA>().var;
       if (auto vt = fn->GetVariableType(var).GetValue(); vt && type_has_name(vt, expected)) return true;
+
+      // BN's HLIL type propagator unwraps scalar typedefs (`typedef uint32_t Ps2VifCode`) on local vars.
+      // Follow SSA definitions (and PHIs) to recover the producer typedef!
+      Ref<HighLevelILFunction> ssa = expr.function->GetSSAForm();
+      if (!ssa) return false;
+      SSAVariable sv;
+      if (expr.operation == HLIL_VAR_SSA) {
+        sv = expr.GetSSAVariable<HLIL_VAR_SSA>();
+      } else {
+        const size_t ssa_idx = expr.function->GetSSAExprIndex(expr.exprIndex);
+        if (ssa_idx >= ssa->GetExprCount()) return false;
+        const auto ssa_e = ssa->GetExpr(ssa_idx);
+        if (ssa_e.operation != HLIL_VAR_SSA) return false;
+        sv = ssa_e.GetSSAVariable<HLIL_VAR_SSA>();
+      }
+      return ssa_var_has_type_name(ssa, fn, sv, expected, depth + 1);
     }
+
+    default:
+      return false;
   }
-  return false;
+}
+
+bool unwrap_cast_parents(const HighLevelILInstruction& instr, HighLevelILInstruction& out_child,
+                         HighLevelILInstruction& out_parent) {
+  if (!instr.function || !instr.HasParent()) return false;
+  HighLevelILInstruction cur = instr;
+  HighLevelILInstruction parent = cur.GetParent();
+  for (int hop = 0; hop < 3 && parent.exprIndex != cur.exprIndex &&
+                    (parent.operation == HLIL_SX || parent.operation == HLIL_ZX || parent.operation == HLIL_LOW_PART);
+       ++hop) {
+    if (!parent.HasParent()) return false;
+    cur = parent;
+    parent = cur.GetParent();
+  }
+  if (parent.exprIndex == cur.exprIndex) return false;
+  out_child = cur;
+  out_parent = parent;
+  return true;
 }
 
 bool parent_context_matches(const HighLevelILInstruction& instr, const char* expected) {
-  if (!instr.function || !instr.HasParent()) return false;
-  const auto parent = instr.GetParent();
-  if (parent.exprIndex == instr.exprIndex) return false;
+  HighLevelILInstruction cur, parent;
+  if (!unwrap_cast_parents(instr, cur, parent)) return false;
 
   switch (parent.operation) {
     case HLIL_CMP_E:
     case HLIL_CMP_NE: {
       const auto left = parent.GetLeftExpr();
       const auto right = parent.GetRightExpr();
-      if (left.exprIndex == instr.exprIndex) return expr_has_type_name(right, expected);
-      if (right.exprIndex == instr.exprIndex) return expr_has_type_name(left, expected);
+      if (left.exprIndex == cur.exprIndex) return expr_has_type_name(right, expected);
+      if (right.exprIndex == cur.exprIndex) return expr_has_type_name(left, expected);
       return false;
     }
     case HLIL_ASSIGN: {
       const auto dest = parent.GetDestExpr<HLIL_ASSIGN>();
-      return dest.exprIndex != instr.exprIndex && expr_has_type_name(dest, expected);
+      return dest.exprIndex != cur.exprIndex && expr_has_type_name(dest, expected);
     }
     case HLIL_ASSIGN_MEM_SSA: {
       const auto dest = parent.GetDestExpr<HLIL_ASSIGN_MEM_SSA>();
-      return dest.exprIndex != instr.exprIndex && expr_has_type_name(dest, expected);
+      return dest.exprIndex != cur.exprIndex && expr_has_type_name(dest, expected);
     }
     case HLIL_VAR_INIT: {
       const auto var = parent.GetDestVariable<HLIL_VAR_INIT>();
@@ -139,7 +223,7 @@ bool parent_context_matches(const HighLevelILInstruction& instr, const char* exp
       const auto args = parent.GetParameterExprs();
       size_t idx = 0;
       for (const auto& arg : args) {
-        if (arg.exprIndex == instr.exprIndex) {
+        if (arg.exprIndex == cur.exprIndex) {
           if (idx < params.size()) {
             auto pt = params[idx].type.GetValue();
             return pt && type_has_name(pt, expected);
@@ -258,7 +342,15 @@ class Ps2VifCodeRenderer final : public ConstantRenderer {
       std::snprintf(cbuf, sizeof(cbuf), "0x%02x", cmd);
       tokens.Append(IntegerToken, cbuf, cmd);
     }
-    if (num != 0 || imm != 0) {
+    if (cmd == 0x4Au) {
+      const uint32_t count = (num == 0) ? 256u : num;
+      char ibuf[16];
+      std::snprintf(ibuf, sizeof(ibuf), "0x%x", imm);
+      tokens.Append(TextToken, ", num=");
+      tokens.Append(IntegerToken, std::to_string(count), count);
+      tokens.Append(TextToken, ", ");
+      tokens.Append(IntegerToken, ibuf, imm);
+    } else if (num != 0 || imm != 0) {
       char ibuf[16];
       std::snprintf(ibuf, sizeof(ibuf), "0x%x", imm);
       if (num != 0) {

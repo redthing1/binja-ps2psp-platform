@@ -24,15 +24,20 @@ struct VfpuPrefixState {
   bool spfx_known = true;
   bool tpfx_known = true;
   bool dpfx_known = true;
+  bool spfx_dirty = false;
+  bool tpfx_dirty = false;
+  bool dpfx_dirty = false;
   uint32_t spfx = kDefaultST;
   uint32_t tpfx = kDefaultST;
   uint32_t dpfx = kDefaultD;
 
   bool is_default() const {
-    return spfx_known && tpfx_known && dpfx_known && spfx == kDefaultST && tpfx == kDefaultST && dpfx == kDefaultD;
+    return spfx_known && tpfx_known && dpfx_known && !spfx_dirty && !tpfx_dirty && !dpfx_dirty &&
+           spfx == kDefaultST && tpfx == kDefaultST && dpfx == kDefaultD;
   }
   bool operator==(const VfpuPrefixState& o) const {
     return spfx_known == o.spfx_known && tpfx_known == o.tpfx_known && dpfx_known == o.dpfx_known &&
+           spfx_dirty == o.spfx_dirty && tpfx_dirty == o.tpfx_dirty && dpfx_dirty == o.dpfx_dirty &&
            (!spfx_known || spfx == o.spfx) && (!tpfx_known || tpfx == o.tpfx) && (!dpfx_known || dpfx == o.dpfx);
   }
 };

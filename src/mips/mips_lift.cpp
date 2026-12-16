@@ -23,12 +23,18 @@ inline ExprId read_gpr32(LowLevelILFunction& il, size_t w, uint32_t r) {
 }
 
 inline void write_gpr(LowLevelILFunction& il, size_t w, uint32_t r, ExprId val) {
-  if (r == REG_ZERO) return;
+  if (r == REG_ZERO) {
+    il.AddInstruction(il.Nop());
+    return;
+  }
   il.AddInstruction(il.SetRegister(w, r, val));
 }
 
 inline void write_gpr32_sext(LowLevelILFunction& il, size_t w, uint32_t r, ExprId val32) {
-  if (r == REG_ZERO) return;
+  if (r == REG_ZERO) {
+    il.AddInstruction(il.Nop());
+    return;
+  }
   if (w == 4) {
     il.AddInstruction(il.SetRegister(4, r, val32));
   } else {
@@ -36,15 +42,177 @@ inline void write_gpr32_sext(LowLevelILFunction& il, size_t w, uint32_t r, ExprI
   }
 }
 
-inline ExprId mem_addr(LowLevelILFunction& il, size_t w, uint32_t base, int32_t off) {
-  if (base == REG_ZERO) return il.ConstPointer(w, static_cast<uint32_t>(off));
+inline ExprId mem_addr_raw(LowLevelILFunction& il, size_t w, uint32_t base, int32_t off) {
+  if (base == REG_ZERO) return il.ConstPointer(4, static_cast<uint32_t>(off));
   if (off == 0) return read_gpr(il, w, base);
   return il.Add(w, il.Register(w, base), il.Const(w, sext64(off)));
 }
 
+inline ExprId mem_addr(LowLevelILFunction& il, size_t w, uint32_t base, int32_t off) {
+  if (base == REG_ZERO) return il.ConstPointer(4, static_cast<uint32_t>(off));
+  ExprId ea = mem_addr_raw(il, w, base, off);
+  // On R5900 (64-bit GPRs, 32-bit address space), keep $sp/$gp native 8-byte for StackFrameOffset
+  // and $gp constant propagation, and truncate all other memory addresses to 4 bytes so KSEG0/KSEG1
+  // sign-extended pointers (0xFFFFFFFF80xxxxxx) resolve cleanly in the 32-bit view.
+  if (w == 8 && base != REG_SP && base != REG_GP) {
+    return il.LowPart(4, ea);
+  }
+  return ea;
+}
+
 inline ExprId mem_addr32(LowLevelILFunction& il, size_t w, uint32_t base, int32_t off) {
-  ExprId ea = mem_addr(il, w, base, off);
+  if (base == REG_ZERO) return il.ConstPointer(4, static_cast<uint32_t>(off));
+  ExprId ea = mem_addr_raw(il, w, base, off);
   return (w == 8) ? il.LowPart(4, ea) : ea;
+}
+
+inline void write_load_gpr(LowLevelILFunction& il, size_t w, uint32_t rt, ExprId val) {
+  // Preserve side-effecting/volatile MMIO dummy loads into $zero via kDiscardTemp.
+  if (rt == REG_ZERO) {
+    il.AddInstruction(il.SetRegister(w, kDiscardTemp, val));
+    return;
+  }
+  il.AddInstruction(il.SetRegister(w, rt, val));
+}
+
+inline void write_load_gpr32_sext(LowLevelILFunction& il, size_t w, uint32_t rt, ExprId val32) {
+  if (rt == REG_ZERO) {
+    il.AddInstruction(il.SetRegister(4, kDiscardTemp, val32));
+    return;
+  }
+  write_gpr32_sext(il, w, rt, val32);
+}
+
+bool delay_may_write_gpr(const MipsInsn& d, uint32_t r) {
+  if (r == REG_ZERO || d.op == MipsOp::Nop) return false;
+  switch (d.op) {
+    case MipsOp::Sb:
+    case MipsOp::Sh:
+    case MipsOp::Sw:
+    case MipsOp::Sd:
+    case MipsOp::Sq:
+    case MipsOp::Swl:
+    case MipsOp::Swr:
+    case MipsOp::Sdl:
+    case MipsOp::Sdr:
+    case MipsOp::Swc1:
+    case MipsOp::Lwc1:
+    case MipsOp::Sqc2:
+    case MipsOp::Lqc2:
+    case MipsOp::Cache:
+    case MipsOp::Pref:
+    case MipsOp::Sync:
+    case MipsOp::Mthi:
+    case MipsOp::Mtlo:
+    case MipsOp::Mtsa:
+    case MipsOp::Mtsab:
+    case MipsOp::Mtsah:
+    case MipsOp::Mtc0:
+    case MipsOp::Ctc0:
+    case MipsOp::Mtdr:
+    case MipsOp::Mtc1:
+    case MipsOp::Ctc1:
+    case MipsOp::Mtic:
+    case MipsOp::Wrpgpr:
+    case MipsOp::Div:
+    case MipsOp::Divu:
+    case MipsOp::Madd:
+    case MipsOp::Maddu:
+    case MipsOp::Msub:
+    case MipsOp::Msubu:
+    case MipsOp::MmiDiv1:
+    case MipsOp::MmiDivu1:
+    case MipsOp::MmiMthi1:
+    case MipsOp::MmiMtlo1:
+    case MipsOp::Pmthl:
+    case MipsOp::Qmtc2:
+    case MipsOp::Ctc2:
+    case MipsOp::Vcallms:
+    case MipsOp::Vcallmsr:
+    case MipsOp::Vnop:
+    case MipsOp::AddS:
+    case MipsOp::SubS:
+    case MipsOp::MulS:
+    case MipsOp::DivS:
+    case MipsOp::SqrtS:
+    case MipsOp::AbsS:
+    case MipsOp::MovS:
+    case MipsOp::NegS:
+    case MipsOp::RsqrtS:
+    case MipsOp::AddaS:
+    case MipsOp::SubaS:
+    case MipsOp::MulaS:
+    case MipsOp::MaddS:
+    case MipsOp::MsubS:
+    case MipsOp::MaddaS:
+    case MipsOp::MsubaS:
+    case MipsOp::MaxS:
+    case MipsOp::MinS:
+    case MipsOp::CvtWS:
+    case MipsOp::RoundWS:
+    case MipsOp::TruncWS:
+    case MipsOp::CeilWS:
+    case MipsOp::FloorWS:
+    case MipsOp::CvtSW:
+    case MipsOp::CmpS:
+      return false;
+    case MipsOp::VfpuOp:
+      // Only mfv / mfvc write a GPR (rt).
+      return d.rt == r;
+    default:
+      if (d.op >= MipsOp::Vadd && d.op <= MipsOp::Vrxor) return false;
+      if (d.rd == r || d.rt == r) return true;
+      if (r == REG_RA && (d.branch_kind == BranchKind::Call || d.branch_kind == BranchKind::ConditionalCall ||
+                          d.branch_kind == BranchKind::IndirectCall)) {
+        return true;
+      }
+      return false;
+  }
+}
+
+bool delay_clobbers_branch_cond(const MipsInsn& br, const MipsInsn* delay) {
+  if (!delay || delay->op == MipsOp::Nop) return false;
+  if (delay->op == MipsOp::Invalid) return true;
+  switch (br.op) {
+    case MipsOp::Beq:
+    case MipsOp::Beql:
+    case MipsOp::Bne:
+    case MipsOp::Bnel:
+      return delay_may_write_gpr(*delay, br.rs) || delay_may_write_gpr(*delay, br.rt);
+    case MipsOp::Blez:
+    case MipsOp::Blezl:
+    case MipsOp::Bgtz:
+    case MipsOp::Bgtzl:
+    case MipsOp::Bltz:
+    case MipsOp::Bltzl:
+    case MipsOp::Bgez:
+    case MipsOp::Bgezl:
+    case MipsOp::Bltzal:
+    case MipsOp::Bltzall:
+    case MipsOp::Bgezal:
+    case MipsOp::Bgezall:
+      return delay_may_write_gpr(*delay, br.rs);
+    case MipsOp::Bc0f:
+    case MipsOp::Bc0fl:
+    case MipsOp::Bc0t:
+    case MipsOp::Bc0tl:
+      return delay->op == MipsOp::Mtc0 || delay->op == MipsOp::Ctc0 || delay->op == MipsOp::Mtdr ||
+             delay->op == MipsOp::Ei || delay->op == MipsOp::Di || delay->op == MipsOp::Syscall;
+    case MipsOp::Bc1f:
+    case MipsOp::Bc1fl:
+    case MipsOp::Bc1t:
+    case MipsOp::Bc1tl:
+      return delay->op == MipsOp::CmpS || delay->op == MipsOp::Ctc1 || delay->op == MipsOp::Syscall;
+    case MipsOp::Bc2f:
+    case MipsOp::Bc2fl:
+    case MipsOp::Bc2t:
+    case MipsOp::Bc2tl:
+      return (delay->op >= MipsOp::Lqc2 && delay->op <= MipsOp::Vrxor) || delay->op == MipsOp::Syscall;
+    case MipsOp::VfpuOp:
+      return delay->op == MipsOp::VfpuOp || delay->op == MipsOp::Syscall;
+    default:
+      return true;
+  }
 }
 
 inline ExprId read_fpr(LowLevelILFunction& il, uint32_t f) { return il.Register(4, fpr_reg(f)); }
@@ -466,6 +634,10 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     // Conditional moves
     case MipsOp::Movz:
     case MipsOp::Movn: {
+      if (insn.rd == REG_ZERO) {
+        il.AddInstruction(il.Nop());
+        return true;
+      }
       LowLevelILLabel t_lbl, f_lbl;
       ExprId cond = (insn.op == MipsOp::Movz)
                         ? il.CompareEqual(w, read_gpr(il, w, insn.rt), il.Const(w, 0))
@@ -562,7 +734,10 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     }
     case MipsOp::Max:
     case MipsOp::Min: {
-      if (insn.rd == REG_ZERO) return true;
+      if (insn.rd == REG_ZERO) {
+        il.AddInstruction(il.Nop());
+        return true;
+      }
       auto a = [&]() { return read_gpr(il, 4, insn.rs); };
       auto b = [&]() { return read_gpr(il, 4, insn.rt); };
       LowLevelILLabel t_lbl, f_lbl, d_lbl;
@@ -579,13 +754,19 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     }
     case MipsOp::Clz:
     case MipsOp::Clo: {
-      if (insn.rd == REG_ZERO) return true;
+      if (insn.rd == REG_ZERO) {
+        il.AddInstruction(il.Nop());
+        return true;
+      }
       uint32_t id = (insn.op == MipsOp::Clz) ? INTRIN_CLZ : INTRIN_CLO;
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rd)}, id, {read_gpr(il, 4, insn.rs)}));
       return true;
     }
     case MipsOp::Ext: {
-      if (insn.rt == REG_ZERO) return true;
+      if (insn.rt == REG_ZERO) {
+        il.AddInstruction(il.Nop());
+        return true;
+      }
       const uint32_t pos = insn.sa;
       const uint32_t size = static_cast<uint32_t>(insn.rd) + 1u;
       const uint32_t mask = (size >= 32u) ? 0xFFFFFFFFu : ((1u << size) - 1u);
@@ -595,7 +776,10 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       return true;
     }
     case MipsOp::Ins: {
-      if (insn.rt == REG_ZERO) return true;
+      if (insn.rt == REG_ZERO) {
+        il.AddInstruction(il.Nop());
+        return true;
+      }
       const uint32_t pos = insn.sa;
       const uint32_t size = static_cast<uint32_t>(insn.rd - insn.sa) + 1u;
       const uint32_t field_mask = (size >= 32u) ? 0xFFFFFFFFu : ((1u << size) - 1u);
@@ -615,16 +799,22 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     case MipsOp::Wsbh:
       if (insn.rd != REG_ZERO) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rd)}, INTRIN_WSBH, {read_gpr(il, 4, insn.rt)}));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Wsbw:
       if (insn.rd != REG_ZERO) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rd)}, INTRIN_WSBW, {read_gpr(il, 4, insn.rt)}));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Bitrev:
       if (insn.rd != REG_ZERO) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rd)}, INTRIN_BITREV, {read_gpr(il, 4, insn.rt)}));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Halt:
@@ -643,37 +833,53 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     case MipsOp::Rdhwr:
       if (insn.rt != REG_ZERO) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rt)}, INTRIN_RDHWR, {il.Const(4, insn.rd)}));
+      } else {
+        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_RDHWR, {il.Const(4, insn.rd)}));
       }
       return true;
 
     // Loads & Stores
     case MipsOp::Lb:
-      write_gpr(il, w, insn.rt, il.SignExtend(w, il.Load(1, mem_addr(il, w, insn.rs, insn.simm))));
+      write_load_gpr(il, w, insn.rt, il.SignExtend(w, il.Load(1, mem_addr(il, w, insn.rs, insn.simm))));
       return true;
     case MipsOp::Lbu:
-      write_gpr(il, w, insn.rt, il.ZeroExtend(w, il.Load(1, mem_addr(il, w, insn.rs, insn.simm))));
+      write_load_gpr(il, w, insn.rt, il.ZeroExtend(w, il.Load(1, mem_addr(il, w, insn.rs, insn.simm))));
       return true;
     case MipsOp::Lh:
-      write_gpr(il, w, insn.rt, il.SignExtend(w, il.Load(2, mem_addr(il, w, insn.rs, insn.simm))));
+      write_load_gpr(il, w, insn.rt, il.SignExtend(w, il.Load(2, mem_addr(il, w, insn.rs, insn.simm))));
       return true;
     case MipsOp::Lhu:
-      write_gpr(il, w, insn.rt, il.ZeroExtend(w, il.Load(2, mem_addr(il, w, insn.rs, insn.simm))));
+      write_load_gpr(il, w, insn.rt, il.ZeroExtend(w, il.Load(2, mem_addr(il, w, insn.rs, insn.simm))));
       return true;
     case MipsOp::Lw:
-      write_gpr32_sext(il, w, insn.rt, il.Load(4, mem_addr(il, w, insn.rs, insn.simm)));
+      write_load_gpr32_sext(il, w, insn.rt, il.Load(4, mem_addr(il, w, insn.rs, insn.simm)));
       return true;
     case MipsOp::Lwu:
-      write_gpr(il, 8, insn.rt, il.ZeroExtend(8, il.Load(4, mem_addr(il, 8, insn.rs, insn.simm))));
+      write_load_gpr(il, 8, insn.rt, il.ZeroExtend(8, il.Load(4, mem_addr(il, 8, insn.rs, insn.simm))));
       return true;
     case MipsOp::Ld:
-      write_gpr(il, 8, insn.rt, il.Load(8, mem_addr(il, 8, insn.rs, insn.simm)));
+      write_load_gpr(il, 8, insn.rt, il.Load(8, mem_addr(il, 8, insn.rs, insn.simm)));
       return true;
     case MipsOp::Lq: {
       // R5900 LQ: silently masks address & ~0xF, loads 128b into (rt, rt_hi).
-      if (insn.rt == REG_ZERO) return true;
-      il.AddInstruction(il.SetRegister(8, LLIL_TEMP(0), il.And(8, mem_addr(il, 8, insn.rs, insn.simm), il.Const(8, ~0xFULL))));
-      il.AddInstruction(il.SetRegister(8, insn.rt, il.Load(8, il.Register(8, LLIL_TEMP(0)))));
-      il.AddInstruction(il.SetRegister(8, gpr_hi(insn.rt), il.Load(8, il.Add(8, il.Register(8, LLIL_TEMP(0)), il.Const(8, 8)))));
+      // Keep $sp stack accesses mask-free so BN tracks StackFrameOffset cleanly.
+      if (insn.rs == REG_SP) {
+        const int32_t aligned_off = insn.simm & ~0xF;
+        if (insn.rt == REG_ZERO) {
+          il.AddInstruction(il.SetRegister(8, kDiscardTemp, il.Load(8, mem_addr(il, 8, REG_SP, aligned_off))));
+        } else {
+          il.AddInstruction(il.SetRegister(8, insn.rt, il.Load(8, mem_addr(il, 8, REG_SP, aligned_off))));
+          il.AddInstruction(il.SetRegister(8, gpr_hi(insn.rt), il.Load(8, mem_addr(il, 8, REG_SP, aligned_off + 8))));
+        }
+        return true;
+      }
+      il.AddInstruction(il.SetRegister(4, LLIL_TEMP(0), il.And(4, mem_addr32(il, 8, insn.rs, insn.simm), il.Const(4, ~0xFu))));
+      if (insn.rt == REG_ZERO) {
+        il.AddInstruction(il.SetRegister(8, kDiscardTemp, il.Load(8, il.Register(4, LLIL_TEMP(0)))));
+      } else {
+        il.AddInstruction(il.SetRegister(8, insn.rt, il.Load(8, il.Register(4, LLIL_TEMP(0)))));
+        il.AddInstruction(il.SetRegister(8, gpr_hi(insn.rt), il.Load(8, il.Add(4, il.Register(4, LLIL_TEMP(0)), il.Const(4, 8)))));
+      }
       return true;
     }
     case MipsOp::Sb:
@@ -690,10 +896,17 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       return true;
     case MipsOp::Sq: {
       // R5900 SQ: silently masks address & ~0xF, stores (rt, rt_hi).
-      il.AddInstruction(il.SetRegister(8, LLIL_TEMP(0), il.And(8, mem_addr(il, 8, insn.rs, insn.simm), il.Const(8, ~0xFULL))));
-      il.AddInstruction(il.Store(8, il.Register(8, LLIL_TEMP(0)), read_gpr(il, 8, insn.rt)));
+      // Keep $sp stack accesses mask-free so BN tracks StackFrameOffset cleanly.
       ExprId hi_val = (insn.rt == REG_ZERO) ? il.Const(8, 0) : il.Register(8, gpr_hi(insn.rt));
-      il.AddInstruction(il.Store(8, il.Add(8, il.Register(8, LLIL_TEMP(0)), il.Const(8, 8)), hi_val));
+      if (insn.rs == REG_SP) {
+        const int32_t aligned_off = insn.simm & ~0xF;
+        il.AddInstruction(il.Store(8, mem_addr(il, 8, REG_SP, aligned_off), read_gpr(il, 8, insn.rt)));
+        il.AddInstruction(il.Store(8, mem_addr(il, 8, REG_SP, aligned_off + 8), hi_val));
+        return true;
+      }
+      il.AddInstruction(il.SetRegister(4, LLIL_TEMP(0), il.And(4, mem_addr32(il, 8, insn.rs, insn.simm), il.Const(4, ~0xFu))));
+      il.AddInstruction(il.Store(8, il.Register(4, LLIL_TEMP(0)), read_gpr(il, 8, insn.rt)));
+      il.AddInstruction(il.Store(8, il.Add(4, il.Register(4, LLIL_TEMP(0)), il.Const(4, 8)), hi_val));
       return true;
     }
     case MipsOp::Lwl:
@@ -796,6 +1009,9 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
                                          {il.Const(4, insn.rd), il.Const(4, insn.sel)}));
           il.AddInstruction(il.SetRegister(8, insn.rt, il.SignExtend(8, il.Register(4, LLIL_TEMP(0)))));
         }
+      } else {
+        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_MFC0,
+                                       {il.Const(4, insn.rd), il.Const(4, insn.sel)}));
       }
       return true;
     case MipsOp::Mtc0:
@@ -805,6 +1021,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     case MipsOp::Cfc0:
       if (insn.rt != REG_ZERO) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rt)}, INTRIN_CFC0, {il.Const(4, insn.rd)}));
+      } else {
+        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_CFC0, {il.Const(4, insn.rd)}));
       }
       return true;
     case MipsOp::Ctc0:
@@ -815,6 +1033,9 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(LLIL_TEMP(0))}, INTRIN_MFDR,
                                        {il.Const(4, insn.rd), il.Const(4, insn.sel)}));
         il.AddInstruction(il.SetRegister(8, insn.rt, il.SignExtend(8, il.Register(4, LLIL_TEMP(0)))));
+      } else {
+        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_MFDR,
+                                       {il.Const(4, insn.rd), il.Const(4, insn.sel)}));
       }
       return true;
     case MipsOp::Mtdr:
@@ -853,6 +1074,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     case MipsOp::Rdpgpr:
       if (insn.rd != REG_ZERO) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rd)}, INTRIN_RDPGPR, {il.Const(4, insn.rt)}));
+      } else {
+        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_RDPGPR, {il.Const(4, insn.rt)}));
       }
       return true;
     case MipsOp::Wrpgpr:
@@ -891,6 +1114,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
         il.AddInstruction(il.SetRegister(4, REG_FCR31, read_gpr32(il, w, insn.rt)));
         il.AddInstruction(il.SetFlag(
             FLAG_FCC0, il.CompareNotEqual(4, il.And(4, read_gpr32(il, w, insn.rt), il.Const(4, 1u << 23)), il.Const(4, 0))));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     }
@@ -991,17 +1216,17 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     // Context-free branch fallback (when called outside LiftFunction, e.g. linear sweep / probes).
     case MipsOp::Jr:
       if (insn.rs == REG_RA) {
-        il.AddInstruction(il.Return(read_gpr(il, w, REG_RA)));
+        il.AddInstruction(il.Return(read_gpr32(il, w, REG_RA)));
       } else {
-        il.AddInstruction(il.Jump(read_gpr(il, w, insn.rs)));
+        il.AddInstruction(il.Jump(read_gpr32(il, w, insn.rs)));
       }
       return true;
     case MipsOp::Jalr:
       if (insn.rd == REG_ZERO) {
-        if (insn.rs == REG_RA) il.AddInstruction(il.Return(read_gpr(il, w, REG_RA)));
-        else il.AddInstruction(il.Jump(read_gpr(il, w, insn.rs)));
+        if (insn.rs == REG_RA) il.AddInstruction(il.Return(read_gpr32(il, w, REG_RA)));
+        else il.AddInstruction(il.Jump(read_gpr32(il, w, insn.rs)));
       } else {
-        il.AddInstruction(il.Call(read_gpr(il, w, insn.rs)));
+        il.AddInstruction(il.Call(read_gpr32(il, w, insn.rs)));
       }
       return true;
     case MipsOp::Jal:
@@ -1060,32 +1285,49 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
 
   // Indirect jump / Return (jr, or jalr $zero, $rs)
   if (br.branch_kind == BranchKind::Return || br.branch_kind == BranchKind::IndirectJump) {
-    // Snapshot jump register into kBranchTemp (disjoint from all delay-slot temps!).
-    il.AddInstruction(il.SetRegister(w, kBranchTemp, read_gpr(il, w, br.rs)));
-    emit_delay();
-    if (br.branch_kind == BranchKind::Return) {
-      il.AddInstruction(il.Return(il.Register(w, kBranchTemp)));
+    const bool need_snap = delay && delay->op != MipsOp::Nop &&
+                           (delay->op == MipsOp::Invalid || delay_may_write_gpr(*delay, br.rs));
+    if (need_snap) {
+      // Snapshot jump register into kBranchTemp (disjoint from all delay-slot temps!).
+      il.AddInstruction(il.SetRegister(4, kBranchTemp, read_gpr32(il, w, br.rs)));
+      emit_delay();
+      ExprId tgt = il.Register(4, kBranchTemp);
+      if (br.branch_kind == BranchKind::Return) il.AddInstruction(il.Return(tgt));
+      else il.AddInstruction(il.Jump(tgt));
     } else {
-      il.AddInstruction(il.Jump(il.Register(w, kBranchTemp)));
+      emit_delay();
+      ExprId tgt = read_gpr32(il, w, br.rs);
+      if (br.branch_kind == BranchKind::Return) il.AddInstruction(il.Return(tgt));
+      else il.AddInstruction(il.Jump(tgt));
     }
     return true;
   }
 
   // Indirect call (jalr rd, rs with rd != $zero)
   if (br.branch_kind == BranchKind::IndirectCall) {
-    // Snapshot target BEFORE link write & delay slot so `jalr $t9, $t9` jumps to OLD $t9 while delay sees NEW $t9!
-    il.AddInstruction(il.SetRegister(w, kBranchTemp, read_gpr(il, w, br.rs)));
-    if (br.rd != REG_RA && br.rd != REG_ZERO) {
-      il.AddInstruction(il.SetRegister(w, br.rd, il.ConstPointer(w, fallthrough)));
+    const bool link_writes_rs = (br.rd != REG_RA && br.rd != REG_ZERO && br.rd == br.rs);
+    const bool need_snap = link_writes_rs || (delay && delay->op != MipsOp::Nop &&
+                                              (delay->op == MipsOp::Invalid || delay_may_write_gpr(*delay, br.rs)));
+    if (need_snap) {
+      // Snapshot target BEFORE link write & delay slot so `jalr $t9, $t9` jumps to OLD $t9 while delay sees NEW $t9!
+      il.AddInstruction(il.SetRegister(4, kBranchTemp, read_gpr32(il, w, br.rs)));
+      if (br.rd != REG_RA && br.rd != REG_ZERO) {
+        il.AddInstruction(il.SetRegister(w, br.rd, il.ConstPointer(w, fallthrough)));
+      }
+      emit_delay();
+      il.AddInstruction(il.Call(il.Register(4, kBranchTemp)));
+    } else {
+      if (br.rd != REG_RA && br.rd != REG_ZERO) {
+        il.AddInstruction(il.SetRegister(w, br.rd, il.ConstPointer(w, fallthrough)));
+      }
+      emit_delay();
+      il.AddInstruction(il.Call(read_gpr32(il, w, br.rs)));
     }
-    emit_delay();
-    il.AddInstruction(il.Call(il.Register(w, kBranchTemp)));
     return true;
   }
 
   // Conditional branch or conditional call
   if (br.branch_kind == BranchKind::Conditional || br.branch_kind == BranchKind::ConditionalCall) {
-    const ExprId cond_expr = branch_cond_expr(profile, br, il);
     const bool is_call = (br.branch_kind == BranchKind::ConditionalCall);
 
     if (is_call) {
@@ -1099,12 +1341,20 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
         return true;
       }
       if (br.target == fallthrough) {
-        il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
         if (!br.branch_likely) {
+          il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
           emit_delay();
         } else {
+          // Snapshot cond before writing $ra if rs == $ra!
+          const bool need_ra_snap = (br.rs == REG_RA);
+          if (need_ra_snap) {
+            il.AddInstruction(il.SetRegister(1, kBranchTemp, il.BoolToInt(1, branch_cond_expr(profile, br, il))));
+          }
+          il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
           LowLevelILLabel taken_lbl, done_lbl;
-          il.AddInstruction(il.If(cond_expr, taken_lbl, done_lbl));
+          ExprId c = need_ra_snap ? il.CompareNotEqual(1, il.Register(1, kBranchTemp), il.Const(1, 0))
+                                  : branch_cond_expr(profile, br, il);
+          il.AddInstruction(il.If(c, taken_lbl, done_lbl));
           il.MarkLabel(taken_lbl);
           emit_delay();
           il.AddInstruction(il.Goto(done_lbl));
@@ -1114,8 +1364,15 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
       }
       LowLevelILLabel taken_lbl, done_lbl;
       if (br.branch_likely) {
+        // Snapshot cond before setting $ra when rs == $ra so `bltzall $ra, tgt` tests OLD $ra!
+        const bool need_ra_snap = (br.rs == REG_RA);
+        if (need_ra_snap) {
+          il.AddInstruction(il.SetRegister(1, kBranchTemp, il.BoolToInt(1, branch_cond_expr(profile, br, il))));
+        }
         il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
-        il.AddInstruction(il.If(cond_expr, taken_lbl, done_lbl));
+        ExprId c = need_ra_snap ? il.CompareNotEqual(1, il.Register(1, kBranchTemp), il.Const(1, 0))
+                                : branch_cond_expr(profile, br, il);
+        il.AddInstruction(il.If(c, taken_lbl, done_lbl));
         il.MarkLabel(taken_lbl);
         emit_delay();
         il.AddInstruction(il.Call(il.ConstPointer(4, br.target)));
@@ -1123,10 +1380,17 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
         il.MarkLabel(done_lbl);
         return true;
       }
-      il.AddInstruction(il.SetRegister(1, kBranchTemp, il.BoolToInt(1, cond_expr)));
-      il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
-      emit_delay();
-      il.AddInstruction(il.If(il.CompareNotEqual(1, il.Register(1, kBranchTemp), il.Const(1, 0)), taken_lbl, done_lbl));
+      const bool need_snap = (br.rs == REG_RA) || delay_clobbers_branch_cond(br, delay);
+      if (need_snap) {
+        il.AddInstruction(il.SetRegister(1, kBranchTemp, il.BoolToInt(1, branch_cond_expr(profile, br, il))));
+        il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
+        emit_delay();
+        il.AddInstruction(il.If(il.CompareNotEqual(1, il.Register(1, kBranchTemp), il.Const(1, 0)), taken_lbl, done_lbl));
+      } else {
+        il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
+        emit_delay();
+        il.AddInstruction(il.If(branch_cond_expr(profile, br, il), taken_lbl, done_lbl));
+      }
       il.MarkLabel(taken_lbl);
       il.AddInstruction(il.Call(il.ConstPointer(4, br.target)));
       il.AddInstruction(il.Goto(done_lbl));
@@ -1138,7 +1402,8 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
       // Branch-likely: delay slot executes ONLY when taken, NULLIFIED when not taken!
       LowLevelILLabel taken_lbl, not_taken_lbl;
       BNLowLevelILLabel* false_existing = safe_label_for_addr(il, fallthrough);
-      il.AddInstruction(il.If(cond_expr, taken_lbl, false_existing ? *false_existing : not_taken_lbl));
+      il.AddInstruction(il.If(branch_cond_expr(profile, br, il), taken_lbl,
+                              false_existing ? *false_existing : not_taken_lbl));
       il.MarkLabel(taken_lbl);
       emit_delay();
       emit_jump_to_target(il, br.target);
@@ -1149,15 +1414,22 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
       return true;
     }
 
-    // Standard conditional branch: snapshot condition into kBranchTemp BEFORE delay slot!
-    il.AddInstruction(il.SetRegister(1, kBranchTemp, il.BoolToInt(1, cond_expr)));
-    emit_delay();
+    // Standard conditional branch: only snapshot into kBranchTemp when delay slot can clobber cond!
     LowLevelILLabel taken_lbl, not_taken_lbl;
     BNLowLevelILLabel* true_existing = safe_label_for_addr(il, br.target);
     BNLowLevelILLabel* false_existing = safe_label_for_addr(il, fallthrough);
-    il.AddInstruction(il.If(il.CompareNotEqual(1, il.Register(1, kBranchTemp), il.Const(1, 0)),
-                            true_existing ? *true_existing : taken_lbl,
-                            false_existing ? *false_existing : not_taken_lbl));
+    if (delay_clobbers_branch_cond(br, delay)) {
+      il.AddInstruction(il.SetRegister(1, kBranchTemp, il.BoolToInt(1, branch_cond_expr(profile, br, il))));
+      emit_delay();
+      il.AddInstruction(il.If(il.CompareNotEqual(1, il.Register(1, kBranchTemp), il.Const(1, 0)),
+                              true_existing ? *true_existing : taken_lbl,
+                              false_existing ? *false_existing : not_taken_lbl));
+    } else {
+      emit_delay();
+      il.AddInstruction(il.If(branch_cond_expr(profile, br, il),
+                              true_existing ? *true_existing : taken_lbl,
+                              false_existing ? *false_existing : not_taken_lbl));
+    }
     if (!true_existing) {
       il.MarkLabel(taken_lbl);
       emit_jump_to_target(il, br.target);

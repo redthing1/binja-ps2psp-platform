@@ -362,7 +362,7 @@ TEST_CASE("ps2-vu hardening: temp-free ILW HLIL, VI_BACKUP reset across BAL, and
   //    0x20: [E] nop | nop (callee / target)
   //    0x28: nop | nop
   const uint32_t bal_20 = (0x21u << 25) | (15u << 16) | 3u;
-  const uint32_t iaddi_m1 = vu_lower_40(0, 1, 0x1F, 0x0C, 0x3C);  // iaddi vi01, vi01, -1
+  const uint32_t iaddi_m1 = vu_lower_40(0, 1, 1, 0x1F, 0x32);  // iaddi vi01, vi01, -1
   const uint32_t ibne_20 = (0x29u << 25) | (0u << 16) | (1u << 11) | 1u;
   auto bv2 = make_vu_view(vu, 0x0, {
       {bal_20, VU_UPPER_NOP},
@@ -407,4 +407,87 @@ TEST_CASE("ps2-vu hardening: temp-free ILW HLIL, VI_BACKUP reset across BAL, and
     }
   }
   CHECK_MSG(saw_wrapped_link, "BAL at 0x11008000 must write wrapped link index 2 (not 0x1002)");
+}
+
+TEST_CASE("VU deep-audit: clean branch HLIL without temp20, VU0 4KiB wrap at VMA 0, SQRT FloatAbs, shared delay slot") {
+  auto vu = Architecture::GetByName("ps2-vu");
+  auto vu0_plat = Platform::GetByName("ps2-vu0");
+  REQUIRE(vu != nullptr && vu0_plat != nullptr);
+  const uint32_t e_nop = (1u << 30) | VU_UPPER_NOP;
+
+  // 1) Non-clobbering delay slot (`add.x vf01, vf02, vf03 | nop`) after `ibne vi01, vi00, +1` emits ZERO temp20!
+  const uint32_t ibne_p1 = (0x29u << 25) | (0u << 16) | (1u << 11) | 1u;  // target = 0x08 + 8 = 0x10
+  const uint32_t add_x_123 = (0x8u << 21) | (3u << 16) | (2u << 11) | (1u << 6) | 0x28u;
+  auto bv1 = make_vu_view(vu, 0x0, {
+      {ibne_p1, VU_UPPER_NOP},
+      {VU_LOWER_NOP, add_x_123},
+      {VU_LOWER_NOP, e_nop},
+      {VU_LOWER_NOP, VU_UPPER_NOP},
+  });
+  auto f1 = bv1->GetAnalysisFunction(bv1->GetDefaultPlatform(), 0x0);
+  REQUIRE(f1 != nullptr);
+  auto lifted1 = f1->GetLiftedIL();
+  REQUIRE(lifted1 != nullptr);
+  bool saw_temp20 = false;
+  for (size_t i = 0; i < lifted1->GetInstructionCount(); ++i) {
+    auto ins = lifted1->GetInstruction(i);
+    if (ins.operation == LLIL_SET_REG && ins.GetDestRegister<LLIL_SET_REG>() == LLIL_TEMP(20)) saw_temp20 = true;
+  }
+  CHECK_MSG(!saw_temp20, "non-clobbering VU delay slot must not emit kTempBranchCond (temp20)");
+  const std::string hlil1 = ps2psp::test::dump_hlil(f1);
+  CHECK_MSG(hlil1.find("temp") == std::string::npos, "VU branch HLIL must not leak temp20:\n" << hlil1);
+
+  // 2) VU0 platform at VMA 0x0 uses 4 KiB (0x0FFF) memory wrap AND SQRT wraps source in FloatAbs!
+  //    sqrt Q, vf01.x: op=0x40, ftf=0, it=1, id=0x0E (0x39>>2), sub=0x3D (0x3C | 1)
+  const uint32_t lq_v1 = vu_lower_op(0x00, 0xFu, 1, 1, 0);
+  const uint32_t sqrt_q = vu_lower_40(0, 1, 0, 0x0Eu, 0x3Du);
+  std::vector<uint32_t> vu0_words = {lq_v1, VU_UPPER_NOP, sqrt_q, e_nop, VU_LOWER_NOP, VU_UPPER_NOP};
+  auto bv2 = ps2psp::test::make_code_view(vu0_plat, 0x0, vu0_words);
+  auto f2 = bv2->GetAnalysisFunction(vu0_plat, 0x0);
+  REQUIRE(f2 != nullptr);
+  auto lifted2 = f2->GetLiftedIL();
+  REQUIRE(lifted2 != nullptr);
+  bool saw_vu0_mask = false;
+  bool saw_sqrt_abs = false;
+  for (size_t i = 0; i < lifted2->GetInstructionCount(); ++i) {
+    auto ins = lifted2->GetInstruction(i);
+    ins.VisitExprs([&](const LowLevelILInstruction& e) {
+      if (e.operation == LLIL_AND) {
+        auto rhs = e.GetRightExpr<LLIL_AND>();
+        if (rhs.operation == LLIL_CONST && rhs.GetConstant() == 0x0FFFu) saw_vu0_mask = true;
+      }
+      if (e.operation == LLIL_FSQRT && e.GetSourceExpr<LLIL_FSQRT>().operation == LLIL_FABS) {
+        saw_sqrt_abs = true;
+      }
+      return true;
+    });
+  }
+  CHECK_MSG(saw_vu0_mask, "ps2-vu0 at VMA 0 must wrap VU data memory with 0x0FFF (4 KiB)");
+  CHECK_MSG(saw_sqrt_abs, "VU SQRT must wrap source lane in FloatAbs");
+
+  // 3) Shared delay slot: target 0x18 is BOTH a standalone branch target AND the delay slot of branch at 0x10!
+  //    0x00: ibeq vi01, vi00, +2 (-> 0x18)    ; pushes 0x18 BEFORE 0x10!
+  //    0x08: nop | nop
+  //    0x10: b +1 (-> 0x20)                   ; its delay slot is 0x18 (already in instrBlocks!)
+  //    0x18: nop | iaddiu vi02, vi00, 9       ; shared delay slot!
+  //    0x20: [E] nop | nop
+  //    0x28: nop | nop
+  const uint32_t ibeq_18 = (0x28u << 25) | (0u << 16) | (1u << 11) | 2u;  // 0x08 + 16 = 0x18
+  const uint32_t b_20 = (0x20u << 25) | 1u;                                 // 0x18 + 8 = 0x20
+  const uint32_t iaddiu_v2_9 = (0x08u << 25) | (2u << 16) | 9u;
+  auto bv3 = make_vu_view(vu, 0x0, {
+      {ibeq_18, VU_UPPER_NOP},
+      {VU_LOWER_NOP, VU_UPPER_NOP},
+      {b_20, VU_UPPER_NOP},
+      {iaddiu_v2_9, VU_UPPER_NOP},
+      {VU_LOWER_NOP, e_nop},
+      {VU_LOWER_NOP, VU_UPPER_NOP},
+  });
+  auto f3 = bv3->GetAnalysisFunction(bv3->GetDefaultPlatform(), 0x0);
+  REQUIRE(f3 != nullptr);
+  bool blk10_includes_delay = false;
+  for (const auto& bb : f3->GetBasicBlocks()) {
+    if (bb->GetStart() == 0x10 && bb->GetEnd() == 0x20) blk10_includes_delay = true;
+  }
+  CHECK_MSG(blk10_includes_delay, "branch block at 0x10 must include shared delay slot 0x18 (end == 0x20)");
 }

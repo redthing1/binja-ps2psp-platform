@@ -60,6 +60,11 @@ void apply_st_prefix(LowLevelILFunction& il, uint32_t pfx, uint8_t n, uint32_t s
       float c = kConsts[swz | (is_abs ? 4u : 0u)];
       if (is_neg) c = -c;
       e = il.FloatConstSingle(c);
+    } else if (n == 1) {
+      // Single-element prefix application (vdiv / transcendentals / vrot / .s): swizzle selects the sole element 0.
+      e = il.Register(4, src_tmp_base);
+      if (is_abs) e = il.FloatAbs(4, e);
+      if (is_neg) e = il.FloatNeg(4, e);
     } else if (swz >= n) {
       e = il.FloatConstSingle(0.0f);
     } else {
@@ -75,14 +80,15 @@ void apply_st_prefix(LowLevelILFunction& il, uint32_t pfx, uint8_t n, uint32_t s
 }
 
 void snapshot_vec_with_prefix(LowLevelILFunction& il, uint8_t reg7, VfpuSize sz, bool pfx_known, uint32_t pfx,
-                              uint8_t ctrl_idx, uint32_t dst_tmp_base) {
+                              uint8_t ctrl_idx, uint32_t dst_tmp_base, const uint8_t* dyn_swz = nullptr) {
   const uint8_t n = static_cast<uint8_t>(sz);
   const auto regs = vfpu_vec_regs(reg7, sz);
   if (!pfx_known) {
     for (uint8_t i = 0; i < n; ++i) {
+      const uint8_t src_idx = dyn_swz ? dyn_swz[i] : i;
       il.AddInstruction(il.Intrinsic(
           {RegisterOrFlag::Register(dst_tmp_base + i)}, INTRIN_VFPU_APPLY_ST_PFX,
-          {il.Register(4, regs[i]), il.Register(4, vfpu_ctrl(ctrl_idx)), il.Const(4, i)}));
+          {il.Register(4, regs[src_idx]), il.Register(4, vfpu_ctrl(ctrl_idx)), il.Const(4, i)}));
     }
     return;
   }
@@ -129,9 +135,15 @@ void commit_vec_with_dpfx(LowLevelILFunction& il, uint8_t reg7, VfpuSize sz, boo
 }
 
 void emit_clear_runtime_prefixes_if_needed(LowLevelILFunction& il, const VfpuPrefixState& pfx) {
-  if (!pfx.spfx_known) il.AddInstruction(il.SetRegister(4, vfpu_ctrl(0), il.Const(4, VfpuPrefixState::kDefaultST)));
-  if (!pfx.tpfx_known) il.AddInstruction(il.SetRegister(4, vfpu_ctrl(1), il.Const(4, VfpuPrefixState::kDefaultST)));
-  if (!pfx.dpfx_known) il.AddInstruction(il.SetRegister(4, vfpu_ctrl(2), il.Const(4, VfpuPrefixState::kDefaultD)));
+  if (!pfx.spfx_known || pfx.spfx_dirty) {
+    il.AddInstruction(il.SetRegister(4, vfpu_ctrl(0), il.Const(4, VfpuPrefixState::kDefaultST)));
+  }
+  if (!pfx.tpfx_known || pfx.tpfx_dirty) {
+    il.AddInstruction(il.SetRegister(4, vfpu_ctrl(1), il.Const(4, VfpuPrefixState::kDefaultST)));
+  }
+  if (!pfx.dpfx_known || pfx.dpfx_dirty) {
+    il.AddInstruction(il.SetRegister(4, vfpu_ctrl(2), il.Const(4, VfpuPrefixState::kDefaultD)));
+  }
 }
 
 // Build fresh leaf expressions for every operand (no ExprId DAG reuse or orphaned ExprIds).
@@ -604,8 +616,8 @@ bool lift_allegrex_vfpu(const LiftContext& ctx, const MipsInsn& insn, uint64_t a
       static constexpr uint8_t kSwzT[4] = {2, 0, 1, 3};
       const uint32_t spfx_crs = rewrite_st_swizzle(pfx.spfx, 3, kSwzS);
       const uint32_t tpfx_crs = rewrite_st_swizzle(pfx.tpfx, 3, kSwzT);
-      snapshot_vec_with_prefix(il, v.vs, VfpuSize::T, pfx.spfx_known, spfx_crs, 0, kTmpS);
-      snapshot_vec_with_prefix(il, v.vt, VfpuSize::T, pfx.tpfx_known, tpfx_crs, 1, kTmpT);
+      snapshot_vec_with_prefix(il, v.vs, VfpuSize::T, pfx.spfx_known, spfx_crs, 0, kTmpS, kSwzS);
+      snapshot_vec_with_prefix(il, v.vt, VfpuSize::T, pfx.tpfx_known, tpfx_crs, 1, kTmpT, kSwzT);
       for (uint8_t i = 0; i < 3; ++i) {
         il.AddInstruction(il.SetRegister(4, kTmpD + i, il.FloatMult(4, il.Register(4, kTmpS + i), il.Register(4, kTmpT + i))));
       }
@@ -618,7 +630,7 @@ bool lift_allegrex_vfpu(const LiftContext& ctx, const MipsInsn& insn, uint64_t a
       static constexpr uint8_t kSwzT[4] = {1, 0, 2, 3};
       const uint32_t tpfx_det = rewrite_st_swizzle(pfx.tpfx, 2, kSwzT);
       snapshot_vec_with_prefix(il, v.vs, VfpuSize::P, pfx.spfx_known, pfx.spfx, 0, kTmpS);
-      snapshot_vec_with_prefix(il, v.vt, VfpuSize::P, pfx.tpfx_known, tpfx_det, 1, kTmpT);
+      snapshot_vec_with_prefix(il, v.vt, VfpuSize::P, pfx.tpfx_known, tpfx_det, 1, kTmpT, kSwzT);
       ExprId det = il.FloatSub(4, il.FloatMult(4, il.Register(4, kTmpS + 0), il.Register(4, kTmpT + 0)),
                                il.FloatMult(4, il.Register(4, kTmpS + 1), il.Register(4, kTmpT + 1)));
       il.AddInstruction(il.SetRegister(4, kTmpD, det));
@@ -727,9 +739,11 @@ bool lift_allegrex_vfpu(const LiftContext& ctx, const MipsInsn& insn, uint64_t a
       const bool honor_spfx_neg = (v.op == VfpuOp::Vzero || v.op == VfpuOp::Vone);
       for (uint8_t i = 0; i < n; ++i) {
         if (honor_spfx_neg && !pfx.spfx_known) {
+          // Vzero/Vone only honor SPFX negate bits [19:16], ignoring swizzle/abs/const.
           il.AddInstruction(il.Intrinsic(
               {RegisterOrFlag::Register(kTmpD + i)}, INTRIN_VFPU_APPLY_ST_PFX,
-              {il.FloatConstSingle(base_val), il.Register(4, vfpu_ctrl(0)), il.Const(4, i)}));
+              {il.FloatConstSingle(base_val), il.And(4, il.Register(4, vfpu_ctrl(0)), il.Const(4, 0xF0000u)),
+               il.Const(4, i)}));
         } else {
           float val = base_val;
           if (honor_spfx_neg && pfx.spfx_known && ((pfx.spfx >> (16 + i)) & 1u)) val = -val;
@@ -745,9 +759,11 @@ bool lift_allegrex_vfpu(const LiftContext& ctx, const MipsInsn& insn, uint64_t a
       for (uint8_t i = 0; i < n; ++i) {
         const float base_val = (i == one_lane) ? 1.0f : 0.0f;
         if (!pfx.spfx_known) {
+          // Vidt only honors SPFX negate bits [19:16], ignoring swizzle/abs/const.
           il.AddInstruction(il.Intrinsic(
               {RegisterOrFlag::Register(kTmpD + i)}, INTRIN_VFPU_APPLY_ST_PFX,
-              {il.FloatConstSingle(base_val), il.Register(4, vfpu_ctrl(0)), il.Const(4, i)}));
+              {il.FloatConstSingle(base_val), il.And(4, il.Register(4, vfpu_ctrl(0)), il.Const(4, 0xF0000u)),
+               il.Const(4, i)}));
         } else {
           float val = base_val;
           if ((pfx.spfx >> (16 + i)) & 1u) val = -val;
@@ -767,9 +783,11 @@ bool lift_allegrex_vfpu(const LiftContext& ctx, const MipsInsn& insn, uint64_t a
       snapshot_vec_with_prefix(il, v.vs, v.size, true, VfpuPrefixState::kDefaultST, 0, kTmpS);
       const bool strip_neg = (v.op == VfpuOp::Vnrcp || v.op == VfpuOp::Vnsin || v.op == VfpuOp::Vrexp2);
       if (!pfx.spfx_known) {
+        ExprId dyn_spfx = strip_neg ? il.And(4, il.Register(4, vfpu_ctrl(0)), il.Const(4, ~(1u << 16)))
+                                    : il.Register(4, vfpu_ctrl(0));
         il.AddInstruction(il.Intrinsic(
             {RegisterOrFlag::Register(kTmpS + (n - 1))}, INTRIN_VFPU_APPLY_ST_PFX,
-            {il.Register(4, kTmpS + (n - 1)), il.Register(4, vfpu_ctrl(0)), il.Const(4, 0)}));
+            {il.Register(4, kTmpS + (n - 1)), dyn_spfx, il.Const(4, 0)}));
       } else {
         const uint32_t eff_spfx = strip_neg ? (pfx.spfx & ~(1u << 16)) : pfx.spfx;
         if (eff_spfx != VfpuPrefixState::kDefaultST) {
@@ -852,7 +870,9 @@ bool lift_allegrex_vfpu(const LiftContext& ctx, const MipsInsn& insn, uint64_t a
       } else {
         il.AddInstruction(il.SetRegister(4, kTmpD + 0, il.Register(4, kTmpS + 0)));
       }
-      if (n == 4) {
+      if (n == 3) {
+        il.AddInstruction(il.SetRegister(4, kTmpD + 2, il.Register(4, kTmpS + 2)));
+      } else if (n == 4) {
         il.AddInstruction(il.SetRegister(4, kTmpD + 2, il.FloatAdd(4, il.Register(4, kTmpS + 2), il.Register(4, kTmpS + 3))));
         il.AddInstruction(il.SetRegister(4, kTmpD + 3, il.FloatSub(4, il.Register(4, kTmpS + 2), il.Register(4, kTmpS + 3))));
       }
@@ -1257,7 +1277,7 @@ bool lift_allegrex_vfpu(const LiftContext& ctx, const MipsInsn& insn, uint64_t a
       if (!pfx.spfx_known) {
         il.AddInstruction(il.Intrinsic(
             {RegisterOrFlag::Register(kTmpAux + 2)}, INTRIN_VFPU_APPLY_ST_PFX,
-            {il.Register(4, kTmpS), il.Register(4, vfpu_ctrl(0)), il.Const(4, 0)}));
+            {il.Register(4, kTmpS), il.And(4, il.Register(4, vfpu_ctrl(0)), il.Const(4, ~(1u << 16))), il.Const(4, 0)}));
         sin_in = il.Register(4, kTmpAux + 2);
       } else if (pfx.spfx != VfpuPrefixState::kDefaultST) {
         const uint32_t spfx_no_neg = pfx.spfx & ~(1u << 16);

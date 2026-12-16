@@ -197,7 +197,7 @@ void detect_unaligned_pairs_in_block(MipsProfile profile, uint64_t start, const 
   }
 }
 
-// Helper adapted from Binary Ninja's DefaultLiftFunction for relocation patching.
+// Helper matching Binary Ninja's DefaultLiftFunction for external relocation patching.
 void apply_extern_pointer_for_relocation(int64_t operand, LowLevelILFunction& il, size_t start, size_t end,
                                          Ref<Relocation> relocation) {
   ExprId id = static_cast<ExprId>(-1);
@@ -206,21 +206,41 @@ void apply_extern_pointer_for_relocation(int64_t operand, LowLevelILFunction& il
   const uint64_t reloc_start = relocation->GetAddress();
   const uint64_t reloc_end = reloc_start + relocation->GetInfo().size;
 
-  for (size_t i = start; i < end; ++i) {
-    auto instr = il.GetInstruction(i);
-    if (instr.address < reloc_start || instr.address >= reloc_end) continue;
-    instr.VisitExprs([&](const LowLevelILInstruction& expr) {
-      if (expr.operation == LLIL_CONST || expr.operation == LLIL_CONST_PTR) {
-        if (static_cast<int64_t>(expr.GetConstant()) == operand) {
+  if (operand == BN_AUTOCOERCE_EXTERN_PTR) {
+    bool ambiguous = false;
+    for (size_t i = start; i < end && !ambiguous; ++i) {
+      auto instr = il.GetInstruction(i);
+      if (instr.address < reloc_start || instr.address >= reloc_end) continue;
+      instr.VisitExprs([&](const LowLevelILInstruction& expr) {
+        if (expr.operation == LLIL_CONST || expr.operation == LLIL_CONST_PTR) {
+          if (id != static_cast<ExprId>(-1)) {
+            ambiguous = true;
+            return false;
+          }
+          id = expr.exprIndex;
+          size = expr.size;
+          offset = expr.GetConstant();
+        }
+        return true;
+      });
+    }
+    if (ambiguous) return;
+  } else {
+    for (size_t i = start; i < end; ++i) {
+      auto instr = il.GetInstruction(i);
+      if (instr.address < reloc_start || instr.address >= reloc_end) continue;
+      instr.VisitExprs([&](const LowLevelILInstruction& expr) {
+        if ((expr.operation == LLIL_CONST || expr.operation == LLIL_CONST_PTR) &&
+            expr.sourceOperand == static_cast<uint32_t>(operand)) {
           id = expr.exprIndex;
           size = expr.size;
           offset = expr.GetConstant();
           return false;
         }
-      }
-      return true;
-    });
-    if (id != static_cast<ExprId>(-1)) break;
+        return true;
+      });
+      if (id != static_cast<ExprId>(-1)) break;
+    }
   }
   if (id == static_cast<ExprId>(-1)) return;
   offset = offset - relocation->GetTarget();
@@ -384,7 +404,7 @@ std::string MipsArchitecture::GetRegisterName(uint32_t reg) {
 }
 
 std::vector<uint32_t> MipsArchitecture::GetAllFlags() {
-  if (m_profile == MipsProfile::R3000A) return {};
+  if (m_profile == MipsProfile::R3000A) return {FLAG_CP0_COND};
   if (m_profile == MipsProfile::R5900) return {FLAG_FCC0, FLAG_CP0_COND, FLAG_CP2_COND};
   return {FLAG_FCC0, FLAG_VFPU_CC0, FLAG_VFPU_CC1, FLAG_VFPU_CC2, FLAG_VFPU_CC3, FLAG_VFPU_CC4, FLAG_VFPU_CC5};
 }
@@ -1067,6 +1087,12 @@ void MipsArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysis
               break;
             }
             case CallDestination: {
+              // Conditional calls (bltzal/bgezal/bltzall/bgezall) do NOT kill the not-taken fallthrough path
+              // even when their target is noreturn!
+              MipsInsn call_insn;
+              const bool is_cond_call =
+                  (info.length == 4 && decode_mips(m_profile, read_u32_le(opcode), loc.address, call_insn) &&
+                   call_insn.branch_kind == BranchKind::ConditionalCall);
               const uint64_t tgt = info.branchTarget[i];
               if (data->IsOffsetExternSemantics(tgt)) {
                 DataVariable dv;
@@ -1075,8 +1101,10 @@ void MipsArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysis
                   directRefs[tgt].emplace(loc);
                   if (!dv.type->CanReturn()) {
                     directNoReturnCalls.insert(loc);
-                    endsBlock = true;
-                    block->SetCanExit(false);
+                    if (!is_cond_call) {
+                      endsBlock = true;
+                      block->SetCanExit(false);
+                    }
                   }
                 }
                 break;
@@ -1109,8 +1137,10 @@ void MipsArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysis
                     }
                   }
                   directNoReturnCalls.insert(loc);
-                  endsBlock = true;
-                  block->SetCanExit(false);
+                  if (!is_cond_call) {
+                    endsBlock = true;
+                    block->SetCanExit(false);
+                  }
                 }
               }
               break;
@@ -1349,6 +1379,10 @@ bool MipsArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifter
       if (!status) {
         function->AddInstruction(function->AddExpr(LLIL_UNDEF, 0, 0));
         break;
+      }
+      if (countAfter == countBefore) {
+        // Safety net: decoded no-op instruction must emit at least one LLIL op so single-insn blocks stay valid.
+        function->AddInstruction(function->Nop());
       }
     }
 

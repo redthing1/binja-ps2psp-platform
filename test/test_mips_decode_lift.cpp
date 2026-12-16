@@ -499,3 +499,85 @@ TEST_CASE("MIPS core hardening: jr $ra + lq delay slot isolation, bltzal mid-blo
   CHECK((bvt_b[2] & 1u) == 0u);  // flipped to bvf (tf bit cleared)
   CHECK(!ee->IsSkipAndReturnValuePatchAvailable(beql_b.data(), 0x00100000, 4));
 }
+
+TEST_CASE("MIPS deep-audit: clean branch temps, no-op block safety, sp lq/sq frame folding, bltzal noreturn") {
+  auto ee = Architecture::GetByName("ps2-r5900");
+  auto iop = Architecture::GetByName("ps2-iop");
+  REQUIRE(ee != nullptr && iop != nullptr);
+
+  // 1) Non-clobbering delay slots (nop) emit ZERO kBranchTemp (LLIL_TEMP(60)) on beq & jr $ra,
+  //    and non-zero no-op `sll $zero, $zero, 1` never yields LLIL_UNDEF!
+  //    0x00: beq  $a0, $a1, +2 (-> 0x0C)
+  //    0x04: nop
+  //    0x08: sll  $zero, $zero, 1    (writes $zero -> explicit Nop, NOT empty block / LLIL_UNDEF!)
+  //    0x0C: jr   $ra
+  //    0x10: nop
+  const uint32_t beq_p2 = (0x04u << 26) | (REG_A0 << 21) | (REG_A1 << 16) | 2u;
+  const uint32_t sll_zero = (1u << 6);  // sll $zero, $zero, 1
+  const uint32_t jr_ra = (REG_RA << 21) | 0x08u;
+  auto bv1 = make_arch_code_view(iop, 0x00010000, {beq_p2, 0u, sll_zero, jr_ra, 0u});
+  auto funcs1 = bv1->GetAnalysisFunctionList();
+  REQUIRE(funcs1.size() == 1);
+  auto il1 = funcs1[0]->GetLiftedIL();
+  REQUIRE(il1 != nullptr);
+  bool saw_branch_temp = false;
+  bool saw_undef = false;
+  for (size_t i = 0; i < il1->GetInstructionCount(); ++i) {
+    auto ins = il1->GetInstruction(i);
+    if (ins.operation == LLIL_UNDEF) saw_undef = true;
+    if (ins.operation == LLIL_SET_REG && ins.GetDestRegister<LLIL_SET_REG>() == LLIL_TEMP(60)) saw_branch_temp = true;
+  }
+  CHECK_MSG(!saw_branch_temp, "non-clobbering delay slot must not emit kBranchTemp");
+  CHECK_MSG(!saw_undef, "non-zero no-op instruction must not produce LLIL_UNDEF");
+
+  // 2) R5900 `sq $ra, 0x10($sp)` + `lq $ra, 0x10($sp)` uses clean 8-byte $sp offsets without LLIL_TEMP(0),
+  //    and KSEG0 `lw $v0, 0($t0)` narrows base pointer to 4-byte LowPart(4, ...).
+  const uint32_t sq_ra = (0x1Fu << 26) | (REG_SP << 21) | (REG_RA << 16) | 0x0010u;
+  const uint32_t lq_ra = (0x1Eu << 26) | (REG_SP << 21) | (REG_RA << 16) | 0x0010u;
+  const uint32_t lui_kseg = (0x0Fu << 26) | (REG_T0 << 16) | 0x8001u;
+  const uint32_t lw_kseg = (0x23u << 26) | (REG_T0 << 21) | (REG_V0 << 16) | 0u;
+  auto bv2 = make_arch_code_view(ee, 0x00100000, {sq_ra, lw_kseg, lui_kseg, lq_ra, jr_ra, 0u});
+  auto funcs2 = bv2->GetAnalysisFunctionList();
+  REQUIRE(funcs2.size() == 1);
+  auto il2 = funcs2[0]->GetLiftedIL();
+  REQUIRE(il2 != nullptr);
+  bool sp_used_temp0 = false;
+  bool kseg_narrowed_4b = false;
+  for (size_t i = 0; i < il2->GetInstructionCount(); ++i) {
+    auto ins = il2->GetInstruction(i);
+    if (ins.address == 0x00100000 || ins.address == 0x0010000C) {
+      if (ins.operation == LLIL_SET_REG && ins.GetDestRegister<LLIL_SET_REG>() == LLIL_TEMP(0)) sp_used_temp0 = true;
+    } else if (ins.address == 0x00100004) {
+      ins.VisitExprs([&](const LowLevelILInstruction& e) {
+        if (e.operation == LLIL_LOAD && e.GetSourceExpr<LLIL_LOAD>().size == 4) kseg_narrowed_4b = true;
+        return true;
+      });
+    }
+  }
+  CHECK_MSG(!sp_used_temp0, "sq/lq with $sp base must preserve stack frame offsets without LLIL_TEMP(0)");
+  CHECK_MSG(kseg_narrowed_4b, "non-$sp R5900 load address must be 4-byte to prevent KSEG sign-extension");
+
+  // 3) ConditionalCall (`bltzal $a0, noreturn_fn`) preserves fallthrough block even when callee is noreturn!
+  //    0x00: bltzal $a0, +3 (-> 0x10 noreturn_fn)
+  //    0x04: nop
+  //    0x08: jr $ra
+  //    0x0C: addiu $v0, $zero, 7
+  //    0x10: noreturn_fn (marked CanReturn=false): b . (self-loop); nop
+  const uint32_t bltzal_a0 = (0x01u << 26) | (REG_A0 << 21) | (0x10u << 16) | 3u;
+  const uint32_t addiu_v0_7 = (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 7u;
+  const uint32_t b_self = (0x04u << 26) | 0xFFFFu;  // beq $zero, $zero, -1 -> self
+  auto ee_plat = Platform::GetByName("ps2-ee");
+  auto bv3 = ps2psp::test::make_code_view(ee_plat, 0x00100200, {bltzal_a0, 0u, jr_ra, addiu_v0_7, b_self, 0u});
+  auto nret = bv3->AddFunctionForAnalysis(ee_plat, 0x00100210);
+  REQUIRE(nret != nullptr);
+  nret->SetAutoCanReturn(Confidence<bool>(false, BN_FULL_CONFIDENCE));
+  auto caller3 = bv3->GetAnalysisFunction(ee_plat, 0x00100200);
+  REQUIRE(caller3 != nullptr);
+  caller3->Reanalyze();
+  bv3->UpdateAnalysisAndWait();
+  bool reached_ret = false;
+  for (const auto& bb : caller3->GetBasicBlocks()) {
+    if (bb->GetStart() <= 0x00100208 && bb->GetEnd() > 0x00100208) reached_ret = true;
+  }
+  CHECK_MSG(reached_ret, "ConditionalCall bltzal to noreturn callee must keep fallthrough block 0x00100208");
+}

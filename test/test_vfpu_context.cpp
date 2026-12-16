@@ -336,3 +336,89 @@ TEST_CASE("PSP VFPU hardening: vhtfm4 vt vector, mfvc prefix observation, clobbe
   }
   CHECK_MSG(loads_after_clobber > 0, "lvr.q after clobbered $a0 must NOT be fused/elided into Nop");
 }
+
+TEST_CASE("PSP VFPU deep-audit: cross-block prefix propagation/elision, runtime-dirty clear, strict 0x3F/size decode") {
+  auto psp = Architecture::GetByName("psp-allegrex");
+  REQUIRE(psp != nullptr);
+
+  // 1) Cross-block VFPU prefix propagation & elision (requires reading PendingOutgoingEdges during AnalyzeBasicBlocks!).
+  //    0x00: bne $a0, $zero, +2 (-> 0x0C)
+  //    0x04: nop
+  //    0x08: addiu $a1, $a1, 1     (fallthrough merges at 0x0C; neither branch sets a prefix)
+  //    0x0C: vpfxs [-x,y,z,w]      (block 2)
+  //    0x10: j 0x08804018          (jump to block 3)
+  //    0x14: nop
+  //    0x18: vadd.q C000, C100, C200  (block 3 — MUST fold [-x,y,z,w] and elide 0x0C's vpfxs!)
+  //    0x1C: jr $ra; nop
+  const uint32_t bne_p2 = (0x05u << 26) | (REG_A0 << 21) | (REG_ZERO << 16) | 2u;
+  const uint32_t addiu_a1 = (0x09u << 26) | (REG_A1 << 21) | (REG_A1 << 16) | 1u;
+  const uint32_t vpfxs_negx = vpfxs(0x100E4u);
+  const uint32_t j_18 = (0x02u << 26) | (0x08804018u >> 2);
+  const uint32_t vadd_q = (0x18u << 26) | (0x08u << 16) | (0x04u << 8) | 0x00u | vfpu_sz_bits(4);
+
+  auto bv1 = make_arch_code_view(psp, 0x08804000, {bne_p2, 0u, addiu_a1, vpfxs_negx, j_18, 0u, vadd_q, jr_ra(), 0u});
+  auto funcs1 = bv1->GetAnalysisFunctionList();
+  REQUIRE(funcs1.size() == 1);
+  auto il1 = funcs1[0]->GetLiftedIL();
+  REQUIRE(il1 != nullptr);
+  bool vpfxs_wrote_ctrl = false;
+  bool vadd_folded_neg = false;
+  for (size_t i = 0; i < il1->GetInstructionCount(); ++i) {
+    auto ins = il1->GetInstruction(i);
+    if (ins.address == 0x0880400C && ins.operation == LLIL_SET_REG &&
+        ins.GetDestRegister<LLIL_SET_REG>() == vfpu_ctrl(0)) {
+      vpfxs_wrote_ctrl = true;
+    }
+    if (ins.address == 0x08804018) {
+      ins.VisitExprs([&](const LowLevelILInstruction& e) {
+        if (e.operation == LLIL_FNEG) vadd_folded_neg = true;
+        return true;
+      });
+    }
+  }
+  CHECK_MSG(!vpfxs_wrote_ctrl, "cross-block statically consumed vpfxs must be elided");
+  CHECK_MSG(vadd_folded_neg, "cross-block vadd.q must fold [-x,y,z,w] prefix into LLIL_FNEG");
+
+  // 2) Runtime-dirty clearing: `mtvc $a0, SPFX` in one branch followed by statically known elided `vpfxs` + `vadd.q`
+  //    in the join block MUST still emit `vfpu_ctrl(0) = kDefaultST` at `vadd.q`!
+  //    0x00: bne  $a0, $zero, +2 (-> 0x0C)
+  //    0x04: nop
+  //    0x08: mtvc $a1, SPFX    (op=0x12, rs=0x07, rt=$a1, imm=0x0080) -> marks SPFX dirty!
+  //    0x0C: vpfxs [-x,y,z,w]  (elided!)
+  //    0x10: vadd.q C000, C100, C200 -> consumes & MUST clear SPFX to kDefaultST!
+  //    0x14: jr $ra; nop
+  const uint32_t mtvc_spfx = (0x12u << 26) | (0x07u << 21) | (REG_A1 << 16) | 0x0080u;
+  auto bv2 = make_arch_code_view(psp, 0x08804100, {bne_p2, 0u, mtvc_spfx, vpfxs_negx, vadd_q, jr_ra(), 0u});
+  auto funcs2 = bv2->GetAnalysisFunctionList();
+  REQUIRE(funcs2.size() == 1);
+  auto il2 = funcs2[0]->GetLiftedIL();
+  REQUIRE(il2 != nullptr);
+  bool vadd_cleared_dirty_spfx = false;
+  for (size_t i = 0; i < il2->GetInstructionCount(); ++i) {
+    auto ins = il2->GetInstruction(i);
+    if (ins.address == 0x08804110 && ins.operation == LLIL_SET_REG &&
+        ins.GetDestRegister<LLIL_SET_REG>() == vfpu_ctrl(0)) {
+      auto src = ins.GetSourceExpr<LLIL_SET_REG>();
+      if (src.operation == LLIL_CONST && src.GetConstant() == VfpuPrefixState::kDefaultST) {
+        vadd_cleared_dirty_spfx = true;
+      }
+    }
+  }
+  CHECK_MSG(vadd_cleared_dirty_spfx, "vadd.q must clear runtime-dirty SPFX left by mtvc even when its own vpfxs was elided");
+
+  // 3) Strict opcode 0x3F & size-bit validation: reject 0xFFFFFFFF / 0xFC000000 and invalid vbfy1.t, accept vflush.
+  auto decodes = [&](uint32_t w) {
+    uint8_t b[4] = {static_cast<uint8_t>(w), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w >> 16),
+                    static_cast<uint8_t>(w >> 24)};
+    InstructionInfo info;
+    return psp->GetInstructionInfo(b, 0x08804200, 4, info);
+  };
+  CHECK(!decodes(0xFFFFFFFFu));
+  CHECK(!decodes(0xFC000000u));
+  CHECK(decodes(0xFFFF040Du));  // vflush
+  // vbfy1 with size T (invalid; only P/Q allowed): op=0x34, rs=0x02, rt=0x02, sz=T (bit 15=1, bit 7=0)
+  const uint32_t vbfy1_t = (0x34u << 26) | (0x02u << 21) | (0x02u << 16) | vfpu_sz_bits(3);
+  const uint32_t vbfy1_q = (0x34u << 26) | (0x02u << 21) | (0x02u << 16) | vfpu_sz_bits(4);
+  CHECK(!decodes(vbfy1_t));
+  CHECK(decodes(vbfy1_q));
+}

@@ -954,6 +954,8 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
     case MipsOp::Plzcw:
       if (insn.rd != REG_ZERO) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rd)}, INTRIN_MMI_PLZCW, {read_gpr64(il, insn.rs)}));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pmfhl:
@@ -963,6 +965,8 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(LLIL_TEMP(0))}, INTRIN_MMI_PMFHL,
                                        {il.Const(4, insn.sel), lo128, hi128}));
         write_qword_from_temp(il, insn.rd, LLIL_TEMP(0));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pmthl: {
@@ -990,6 +994,8 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
           il.AddInstruction(
               il.SetRegister(8, gpr_hi(insn.rd), il.Or(8, read_gpr_hi64(il, insn.rs), read_gpr_hi64(il, insn.rt))));
         }
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pand:
@@ -997,6 +1003,8 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
         il.AddInstruction(il.SetRegister(8, insn.rd, il.And(8, read_gpr64(il, insn.rs), read_gpr64(il, insn.rt))));
         il.AddInstruction(
             il.SetRegister(8, gpr_hi(insn.rd), il.And(8, read_gpr_hi64(il, insn.rs), read_gpr_hi64(il, insn.rt))));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pxor:
@@ -1004,6 +1012,8 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
         il.AddInstruction(il.SetRegister(8, insn.rd, il.Xor(8, read_gpr64(il, insn.rs), read_gpr64(il, insn.rt))));
         il.AddInstruction(
             il.SetRegister(8, gpr_hi(insn.rd), il.Xor(8, read_gpr_hi64(il, insn.rs), read_gpr_hi64(il, insn.rt))));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pnor:
@@ -1012,6 +1022,8 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
             il.SetRegister(8, insn.rd, il.Not(8, il.Or(8, read_gpr64(il, insn.rs), read_gpr64(il, insn.rt)))));
         il.AddInstruction(il.SetRegister(
             8, gpr_hi(insn.rd), il.Not(8, il.Or(8, read_gpr_hi64(il, insn.rs), read_gpr_hi64(il, insn.rt)))));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pcpyld:
@@ -1021,6 +1033,8 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
         il.AddInstruction(il.SetRegister(8, LLIL_TEMP(1), read_gpr64(il, insn.rs)));
         il.AddInstruction(il.SetRegister(8, insn.rd, il.Register(8, LLIL_TEMP(0))));
         il.AddInstruction(il.SetRegister(8, gpr_hi(insn.rd), il.Register(8, LLIL_TEMP(1))));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pcpyud:
@@ -1030,18 +1044,24 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
         il.AddInstruction(il.SetRegister(8, LLIL_TEMP(1), read_gpr_hi64(il, insn.rt)));
         il.AddInstruction(il.SetRegister(8, insn.rd, il.Register(8, LLIL_TEMP(0))));
         il.AddInstruction(il.SetRegister(8, gpr_hi(insn.rd), il.Register(8, LLIL_TEMP(1))));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pmfhi:
       if (insn.rd != REG_ZERO) {
         il.AddInstruction(il.SetRegister(8, insn.rd, il.Register(8, REG_HI)));
         il.AddInstruction(il.SetRegister(8, gpr_hi(insn.rd), il.Register(8, REG_HI1)));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pmflo:
       if (insn.rd != REG_ZERO) {
         il.AddInstruction(il.SetRegister(8, insn.rd, il.Register(8, REG_LO)));
         il.AddInstruction(il.SetRegister(8, gpr_hi(insn.rd), il.Register(8, REG_LO1)));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Pmthi:
@@ -1152,6 +1172,10 @@ bool lift_r5900_cop2(const MipsInsn& insn, uint64_t, LowLevelILFunction& il) {
 
   // Helper: evaluate 4 masked lanes into temps 0..3, then write to dst (vf or vacc) — aliasing-safe!
   auto apply_vec = [&](bool to_acc, uint8_t dst_vf, auto&& lane_fn) {
+    if (mask == 0 || (!to_acc && dst_vf == 0)) {
+      il.AddInstruction(il.Nop());
+      return;
+    }
     for (uint8_t l = 0; l < 4; ++l) {
       if (lane_on(l)) {
         il.AddInstruction(il.SetRegister(4, LLIL_TEMP(l), lane_fn(l)));
@@ -1165,6 +1189,10 @@ bool lift_r5900_cop2(const MipsInsn& insn, uint64_t, LowLevelILFunction& il) {
   };
 
   auto apply_fminmax = [&](uint32_t intrin, uint8_t dst_vf, auto&& rhs_fn) {
+    if (mask == 0 || dst_vf == 0) {
+      il.AddInstruction(il.Nop());
+      return;
+    }
     for (uint8_t l = 0; l < 4; ++l) {
       if (lane_on(l)) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(LLIL_TEMP(l))}, intrin,
@@ -1178,22 +1206,45 @@ bool lift_r5900_cop2(const MipsInsn& insn, uint64_t, LowLevelILFunction& il) {
 
   switch (insn.op) {
     case MipsOp::Lqc2: {
-      if (insn.rt == 0) return true;
-      ExprId base = (insn.rs == REG_ZERO) ? il.Const(8, sext64(insn.simm))
-                                          : il.Add(8, read_gpr64(il, insn.rs), il.Const(8, sext64(insn.simm)));
-      il.AddInstruction(il.SetRegister(8, LLIL_TEMP(0), il.And(8, base, il.Const(8, ~0xFULL))));
+      if (insn.rt == 0) {
+        il.AddInstruction(il.Nop());
+        return true;
+      }
+      if (insn.rs == REG_SP) {
+        const int32_t aligned_off = insn.simm & ~0xF;
+        for (uint8_t l = 0; l < 4; ++l) {
+          const int32_t o = aligned_off + static_cast<int32_t>(l) * 4;
+          ExprId a = (o == 0) ? il.Register(8, REG_SP) : il.Add(8, il.Register(8, REG_SP), il.Const(8, sext64(o)));
+          write_vf(il, insn.rt, l, il.Load(4, a));
+        }
+        return true;
+      }
+      ExprId base = (insn.rs == REG_ZERO)
+                        ? il.ConstPointer(4, static_cast<uint32_t>(insn.simm))
+                        : il.LowPart(4, il.Add(8, read_gpr64(il, insn.rs), il.Const(8, sext64(insn.simm))));
+      il.AddInstruction(il.SetRegister(4, LLIL_TEMP(0), il.And(4, base, il.Const(4, ~0xFu))));
       for (uint8_t l = 0; l < 4; ++l) {
-        ExprId a = (l == 0) ? il.Register(8, LLIL_TEMP(0)) : il.Add(8, il.Register(8, LLIL_TEMP(0)), il.Const(8, l * 4));
+        ExprId a = (l == 0) ? il.Register(4, LLIL_TEMP(0)) : il.Add(4, il.Register(4, LLIL_TEMP(0)), il.Const(4, l * 4));
         write_vf(il, insn.rt, l, il.Load(4, a));
       }
       return true;
     }
     case MipsOp::Sqc2: {
-      ExprId base = (insn.rs == REG_ZERO) ? il.Const(8, sext64(insn.simm))
-                                          : il.Add(8, read_gpr64(il, insn.rs), il.Const(8, sext64(insn.simm)));
-      il.AddInstruction(il.SetRegister(8, LLIL_TEMP(0), il.And(8, base, il.Const(8, ~0xFULL))));
+      if (insn.rs == REG_SP) {
+        const int32_t aligned_off = insn.simm & ~0xF;
+        for (uint8_t l = 0; l < 4; ++l) {
+          const int32_t o = aligned_off + static_cast<int32_t>(l) * 4;
+          ExprId a = (o == 0) ? il.Register(8, REG_SP) : il.Add(8, il.Register(8, REG_SP), il.Const(8, sext64(o)));
+          il.AddInstruction(il.Store(4, a, read_vf(il, insn.rt, l)));
+        }
+        return true;
+      }
+      ExprId base = (insn.rs == REG_ZERO)
+                        ? il.ConstPointer(4, static_cast<uint32_t>(insn.simm))
+                        : il.LowPart(4, il.Add(8, read_gpr64(il, insn.rs), il.Const(8, sext64(insn.simm))));
+      il.AddInstruction(il.SetRegister(4, LLIL_TEMP(0), il.And(4, base, il.Const(4, ~0xFu))));
       for (uint8_t l = 0; l < 4; ++l) {
-        ExprId a = (l == 0) ? il.Register(8, LLIL_TEMP(0)) : il.Add(8, il.Register(8, LLIL_TEMP(0)), il.Const(8, l * 4));
+        ExprId a = (l == 0) ? il.Register(4, LLIL_TEMP(0)) : il.Add(4, il.Register(4, LLIL_TEMP(0)), il.Const(4, l * 4));
         il.AddInstruction(il.Store(4, a, read_vf(il, insn.rt, l)));
       }
       return true;
@@ -1208,6 +1259,8 @@ bool lift_r5900_cop2(const MipsInsn& insn, uint64_t, LowLevelILFunction& il) {
             8, gpr_hi(insn.rt),
             il.Or(8, il.ZeroExtend(8, read_vf(il, insn.rd, 2)),
                   il.ShiftLeft(8, il.ZeroExtend(8, read_vf(il, insn.rd, 3)), il.Const(4, 32)))));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Qmtc2:
@@ -1216,6 +1269,8 @@ bool lift_r5900_cop2(const MipsInsn& insn, uint64_t, LowLevelILFunction& il) {
         write_vf(il, insn.rd, 1, il.LowPart(4, il.LogicalShiftRight(8, read_gpr64(il, insn.rt), il.Const(4, 32))));
         write_vf(il, insn.rd, 2, il.LowPart(4, read_gpr_hi64(il, insn.rt)));
         write_vf(il, insn.rd, 3, il.LowPart(4, il.LogicalShiftRight(8, read_gpr_hi64(il, insn.rt), il.Const(4, 32))));
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Cfc2:
@@ -1229,6 +1284,8 @@ bool lift_r5900_cop2(const MipsInsn& insn, uint64_t, LowLevelILFunction& il) {
         } else {
           il.AddInstruction(il.SetRegister(8, insn.rt, il.SignExtend(8, il.Register(4, cr))));
         }
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Ctc2:
@@ -1239,6 +1296,8 @@ bool lift_r5900_cop2(const MipsInsn& insn, uint64_t, LowLevelILFunction& il) {
         } else {
           il.AddInstruction(il.Nop());
         }
+      } else {
+        il.AddInstruction(il.Nop());
       }
       return true;
     case MipsOp::Vcallms:

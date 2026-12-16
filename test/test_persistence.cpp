@@ -322,3 +322,70 @@ TEST_CASE(".bndb persistence: PSP PRX preserves VFPU prefix folding, relocated b
   }
   std::filesystem::remove(tmp, ec);
 }
+
+TEST_CASE(".bndb persistence: ELF-finalized IOP IRX leaves zero ghost functions and preserves user byte patches") {
+  // Relocatable IOP IRX with non-zero e_entry (0x08) opened via stock "ELF" view (triggers FinalizeNewView).
+  // On .bndb reopen, stock ElfView::Init() re-injects un-rebased e_entry at 0x08; our loader must prune it
+  // AND preserve user patches made in the relocated MemoryMap region!
+  std::vector<uint8_t> payload(0x0C, 0);
+  // +0x00: nop; nop
+  push_u32(payload, 0u);
+  push_u32(payload, 0u);
+  // +0x08: _start: addiu $v0, $zero, 1; jr $ra; nop
+  push_u32(payload, 0x24020001u);
+  push_u32(payload, 0x03E00008u);
+  push_u32(payload, 0u);
+  const uint32_t load_sz = static_cast<uint32_t>(payload.size() - 0x0C);
+
+  const uint32_t iopmod_off = 0x74 + static_cast<uint32_t>(payload.size());
+  push_u32(payload, 0xFFFFFFFFu);
+  push_u32(payload, 0x08u);  // entry = +0x08 -> rebased 0x00010008
+  push_u32(payload, 0u);
+  push_u32(payload, load_sz);
+  push_u32(payload, 0u);
+  push_u32(payload, 0u);
+  push_u16(payload, 0x0101u);
+  const char mn[] = "elf_irx";
+  payload.insert(payload.end(), mn, mn + sizeof(mn));
+
+  const std::vector<Elf32Phdr> phdrs = {
+      {kPtSceIopMod, iopmod_off, 0, 0, 26 + sizeof(mn), 0, kPfR, 4},
+      {kPtLoad, 0x80, 0, 0, load_sz, load_sz, kPfR | kPfX, 4},
+  };
+  auto blob = make_simple_elf(kElfEtSceIopRelExec, 0x08u, 0, phdrs, payload);
+
+  const auto tmp = std::filesystem::temp_directory_path() / "ps2psp_persist_elf_irx.bndb";
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+
+  {
+    Ref<BinaryView> raw = new BinaryData(new FileMetadata(), blob.data(), blob.size());
+    Ref<BinaryViewType> elf_bvt = BinaryViewType::GetByName("ELF");
+    REQUIRE(elf_bvt != nullptr);
+    Ref<BinaryView> bv = elf_bvt->Create(raw);
+    REQUIRE(bv != nullptr);
+    REQUIRE(bv->Init());
+    bv->UpdateAnalysisAndWait();
+    CHECK(bv->GetDefaultPlatform()->GetName() == "ps2-iop");
+    // Patch instruction at 0x00010008 from `addiu $v0, $zero, 1` to `addiu $v0, $zero, 42`!
+    const uint8_t patched[4] = {0x2Au, 0x00u, 0x02u, 0x24u};
+    REQUIRE(bv->Write(0x00010008, patched, 4) == 4);
+    REQUIRE(bv->CreateDatabase(tmp.string()));
+    bv->GetFile()->Close();
+  }
+  {
+    auto bv = Load(tmp.string(), true);
+    REQUIRE(bv != nullptr);
+    CHECK(bv->GetDefaultPlatform()->GetName() == "ps2-iop");
+    for (const auto& fn : bv->GetAnalysisFunctionList()) {
+      CHECK_MSG(fn->GetStart() >= 0x00010000u,
+                "ELF .bndb reopen must not leave ghost un-rebased function at 0x" << std::hex << fn->GetStart());
+    }
+    uint8_t wb[4] = {};
+    REQUIRE(bv->Read(wb, 0x00010008, 4) == 4);
+    CHECK_MSG(rd_u32_le(wb) == 0x2402002Au,
+              "user byte patch in relocated MemoryMap region must survive .bndb reopen, got 0x" << std::hex << rd_u32_le(wb));
+    bv->GetFile()->Close();
+  }
+  std::filesystem::remove(tmp, ec);
+}

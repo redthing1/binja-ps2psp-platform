@@ -195,16 +195,16 @@ void run_ps2_ee_analysis(BinaryView* view) {
     if (!(seg->GetFlags() & SegmentExecutable)) continue;
     const uint64_t seg_start = seg->GetStart();
     const uint64_t seg_len = seg->GetLength();
-    if (seg_len < 12 || seg_len > 0x04000000) continue;
+    if (seg_len < 8 || seg_len > 0x04000000) continue;
 
     DataBuffer buf = view->ReadBuffer(seg_start, static_cast<size_t>(seg_len));
     const auto* p = static_cast<const uint8_t*>(buf.GetData());
     const size_t blen = buf.GetLength();
-    for (size_t off = 0; off + 12 <= blen; off += 4) {
+    for (size_t off = 0; off + 8 <= blen; off += 4) {
       const uint32_t w0 = loader::rd_u32_le(p + off);
       const uint32_t w1 = loader::rd_u32_le(p + off + 4);
       int32_t sys_num = 0;
-      const bool cand_direct = decode_li_v1(w0, sys_num) &&
+      const bool cand_direct = (off + 12 <= blen) && decode_li_v1(w0, sys_num) &&
                                ((is_syscall_word(w1) && is_jr_ra(loader::rd_u32_le(p + off + 8))) ||
                                 (is_jr_ra(w1) && is_syscall_word(loader::rd_u32_le(p + off + 8))));
       const bool cand_j = !cand_direct && ((w0 >> 26) == 0x02u) && decode_li_v1(w1, sys_num);

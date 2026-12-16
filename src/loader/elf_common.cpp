@@ -87,20 +87,22 @@ bool parse_elf32(BinaryView* raw, Elf32Image& out, bool parse_syms) {
     const uint64_t ph_bytes = static_cast<uint64_t>(out.ehdr.e_phnum) * out.ehdr.e_phentsize;
     if (out.ehdr.e_phoff <= file_len && ph_bytes <= file_len - out.ehdr.e_phoff) {
       DataBuffer buf = raw->ReadBuffer(out.ehdr.e_phoff, ph_bytes);
-      const auto* p = static_cast<const uint8_t*>(buf.GetData());
-      out.phdrs.reserve(out.ehdr.e_phnum);
-      for (uint16_t i = 0; i < out.ehdr.e_phnum; ++i) {
-        const uint8_t* e = p + static_cast<size_t>(i) * out.ehdr.e_phentsize;
-        Elf32Phdr ph;
-        ph.p_type = rd_u32_le(e + 0);
-        ph.p_offset = rd_u32_le(e + 4);
-        ph.p_vaddr = rd_u32_le(e + 8);
-        ph.p_paddr = rd_u32_le(e + 12);
-        ph.p_filesz = rd_u32_le(e + 16);
-        ph.p_memsz = rd_u32_le(e + 20);
-        ph.p_flags = rd_u32_le(e + 24);
-        ph.p_align = rd_u32_le(e + 28);
-        out.phdrs.push_back(ph);
+      if (buf.GetLength() >= ph_bytes) {
+        const auto* p = static_cast<const uint8_t*>(buf.GetData());
+        out.phdrs.reserve(out.ehdr.e_phnum);
+        for (uint16_t i = 0; i < out.ehdr.e_phnum; ++i) {
+          const uint8_t* e = p + static_cast<size_t>(i) * out.ehdr.e_phentsize;
+          Elf32Phdr ph;
+          ph.p_type = rd_u32_le(e + 0);
+          ph.p_offset = rd_u32_le(e + 4);
+          ph.p_vaddr = rd_u32_le(e + 8);
+          ph.p_paddr = rd_u32_le(e + 12);
+          ph.p_filesz = rd_u32_le(e + 16);
+          ph.p_memsz = rd_u32_le(e + 20);
+          ph.p_flags = rd_u32_le(e + 24);
+          ph.p_align = rd_u32_le(e + 28);
+          out.phdrs.push_back(ph);
+        }
       }
     }
   }
@@ -110,38 +112,40 @@ bool parse_elf32(BinaryView* raw, Elf32Image& out, bool parse_syms) {
     const uint64_t sh_bytes = static_cast<uint64_t>(out.ehdr.e_shnum) * out.ehdr.e_shentsize;
     if (out.ehdr.e_shoff <= file_len && sh_bytes <= file_len - out.ehdr.e_shoff) {
       DataBuffer buf = raw->ReadBuffer(out.ehdr.e_shoff, sh_bytes);
-      const auto* p = static_cast<const uint8_t*>(buf.GetData());
-      out.shdrs.reserve(out.ehdr.e_shnum);
-      for (uint16_t i = 0; i < out.ehdr.e_shnum; ++i) {
-        const uint8_t* e = p + static_cast<size_t>(i) * out.ehdr.e_shentsize;
-        Elf32Shdr sh;
-        sh.sh_name = rd_u32_le(e + 0);
-        sh.sh_type = rd_u32_le(e + 4);
-        sh.sh_flags = rd_u32_le(e + 8);
-        sh.sh_addr = rd_u32_le(e + 12);
-        sh.sh_offset = rd_u32_le(e + 16);
-        sh.sh_size = rd_u32_le(e + 20);
-        sh.sh_link = rd_u32_le(e + 24);
-        sh.sh_info = rd_u32_le(e + 28);
-        sh.sh_addralign = rd_u32_le(e + 32);
-        sh.sh_entsize = rd_u32_le(e + 36);
-        out.shdrs.push_back(std::move(sh));
-      }
+      if (buf.GetLength() >= sh_bytes) {
+        const auto* p = static_cast<const uint8_t*>(buf.GetData());
+        out.shdrs.reserve(out.ehdr.e_shnum);
+        for (uint16_t i = 0; i < out.ehdr.e_shnum; ++i) {
+          const uint8_t* e = p + static_cast<size_t>(i) * out.ehdr.e_shentsize;
+          Elf32Shdr sh;
+          sh.sh_name = rd_u32_le(e + 0);
+          sh.sh_type = rd_u32_le(e + 4);
+          sh.sh_flags = rd_u32_le(e + 8);
+          sh.sh_addr = rd_u32_le(e + 12);
+          sh.sh_offset = rd_u32_le(e + 16);
+          sh.sh_size = rd_u32_le(e + 20);
+          sh.sh_link = rd_u32_le(e + 24);
+          sh.sh_info = rd_u32_le(e + 28);
+          sh.sh_addralign = rd_u32_le(e + 32);
+          sh.sh_entsize = rd_u32_le(e + 36);
+          out.shdrs.push_back(std::move(sh));
+        }
 
-      // Resolve section names from .shstrtab
-      if (out.ehdr.e_shstrndx < out.shdrs.size()) {
-        const auto& str_sh = out.shdrs[out.ehdr.e_shstrndx];
-        if (str_sh.sh_offset <= file_len && str_sh.sh_size <= file_len - str_sh.sh_offset && str_sh.sh_size > 0) {
-          DataBuffer sbuf = raw->ReadBuffer(str_sh.sh_offset, str_sh.sh_size);
-          const auto* sp = static_cast<const char*>(sbuf.GetData());
-          const size_t slen = sbuf.GetLength();
-          for (auto& sh : out.shdrs) {
-            if (sh.sh_name < slen) {
-              const size_t max_n = slen - sh.sh_name;
-              const char* start = sp + sh.sh_name;
-              const void* nul = std::memchr(start, '\0', max_n);
-              const size_t len = nul ? static_cast<size_t>(static_cast<const char*>(nul) - start) : max_n;
-              sh.name.assign(start, len);
+        // Resolve section names from .shstrtab
+        if (out.ehdr.e_shstrndx < out.shdrs.size()) {
+          const auto& str_sh = out.shdrs[out.ehdr.e_shstrndx];
+          if (str_sh.sh_offset <= file_len && str_sh.sh_size <= file_len - str_sh.sh_offset && str_sh.sh_size > 0) {
+            DataBuffer sbuf = raw->ReadBuffer(str_sh.sh_offset, str_sh.sh_size);
+            const auto* sp = static_cast<const char*>(sbuf.GetData());
+            const size_t slen = sbuf.GetLength();
+            for (auto& sh : out.shdrs) {
+              if (sh.sh_name < slen) {
+                const size_t max_n = slen - sh.sh_name;
+                const char* start = sp + sh.sh_name;
+                const void* nul = std::memchr(start, '\0', max_n);
+                const size_t len = nul ? static_cast<size_t>(static_cast<const char*>(nul) - start) : max_n;
+                sh.name.assign(start, len);
+              }
             }
           }
         }
@@ -215,8 +219,16 @@ void map_pt_load_with_sections(BinaryView* view, const Elf32Phdr& ph, uint64_t v
                                const std::vector<uint8_t>* relocated_data) {
   if (!view || ph.p_memsz == 0) return;
 
+  uint64_t eff_filesz = std::min<uint64_t>(ph.p_filesz, ph.p_memsz);
+  if (relocated_data) {
+    eff_filesz = std::min<uint64_t>(eff_filesz, relocated_data->size());
+  } else if (Ref<BinaryView> raw = view->GetParentView()) {
+    const uint64_t raw_len = raw->GetLength();
+    eff_filesz = std::min<uint64_t>(eff_filesz, ph.p_offset < raw_len ? (raw_len - ph.p_offset) : 0u);
+  }
+
   const uint64_t seg_start = vaddr_base;
-  const uint64_t file_end = seg_start + ph.p_filesz;
+  const uint64_t file_end = seg_start + eff_filesz;
   const uint64_t seg_end = seg_start + ph.p_memsz;
   const uint32_t full_flags = elf_pf_to_bn_flags(ph.p_flags);
   const uint32_t ro_non_code_flags = SegmentReadable | SegmentContainsData;
@@ -227,8 +239,12 @@ void map_pt_load_with_sections(BinaryView* view, const Elf32Phdr& ph, uint64_t v
     const uint64_t rel_off = s - seg_start;
     if (relocated_data) {
       if (rel_off + len > relocated_data->size()) return;
+      const std::string rname = region_prefix + "_" + std::to_string(idx);
+      auto mm = view->GetMemoryMap();
+      // Preserve existing MemoryMap regions (including user byte patches restored from .bndb!).
+      if (mm->GetMemoryRegionInfo(rname).has_value()) return;
       DataBuffer db(relocated_data->data() + rel_off, static_cast<size_t>(len));
-      view->GetMemoryMap()->AddDataMemoryRegion(region_prefix + "_" + std::to_string(idx), s, db, flags);
+      mm->AddDataMemoryRegion(rname, s, db, flags);
     } else {
       view->AddAutoSegment(s, len, ph.p_offset + rel_off, len, flags);
     }
@@ -236,7 +252,7 @@ void map_pt_load_with_sections(BinaryView* view, const Elf32Phdr& ph, uint64_t v
 
   // Split file-backed portion by per-section permissions using coordinate compression so overlapping
   // or adjacent sections produce clean, merged, non-overlapping segment slices.
-  if (ph.p_filesz > 0) {
+  if (eff_filesz > 0) {
     std::vector<SectionPermRange> clipped;
     std::vector<uint64_t> pts;
     pts.reserve(sec_perms.size() * 2 + 2);
@@ -286,12 +302,16 @@ void map_pt_load_with_sections(BinaryView* view, const Elf32Phdr& ph, uint64_t v
     }
   }
 
-  // BSS / unbacked tail (p_memsz > p_filesz)
+  // BSS / unbacked tail (p_memsz > eff_filesz)
   if (seg_end > file_end) {
     const uint64_t bss_len = seg_end - file_end;
     const uint32_t bss_flags = SegmentReadable | SegmentWritable | SegmentContainsData;
     if (relocated_data) {
-      view->GetMemoryMap()->AddUnbackedMemoryRegion(region_prefix + "_bss", file_end, bss_len, bss_flags, 0);
+      const std::string bname = region_prefix + "_bss";
+      auto mm = view->GetMemoryMap();
+      if (!mm->GetMemoryRegionInfo(bname).has_value()) {
+        mm->AddUnbackedMemoryRegion(bname, file_end, bss_len, bss_flags, 0);
+      }
     } else {
       view->AddAutoSegment(file_end, bss_len, 0, 0, bss_flags);
     }
@@ -315,7 +335,7 @@ void add_unbacked_region_if_free(BinaryView* view, const std::string& sec_name, 
 void clear_auto_segments_and_sections(BinaryView* view, bool clear_auto_syms_and_funcs) {
   if (!view) return;
   if (clear_auto_syms_and_funcs) {
-    // Wipe pre-finalization functions and auto symbols created by stock ElfView::Init()
+    // Wipe pre-finalization functions, auto symbols, and auto data variables created by stock ElfView::Init()
     // at un-rebased addresses or inside non-EE sections (e.g. .vutext) before re-populating.
     auto funcs = view->GetAnalysisFunctionList();
     for (const auto& fn : funcs) {
@@ -325,14 +345,40 @@ void clear_auto_segments_and_sections(BinaryView* view, bool clear_auto_syms_and
     for (const auto& sym : syms) {
       if (sym && sym->IsAutoDefined()) view->UndefineAutoSymbol(sym);
     }
+    auto dvars = view->GetDataVariables();
+    for (const auto& [addr, dv] : dvars) {
+      if (dv.autoDiscovered) view->UndefineDataVariable(addr, false);
+    }
   }
   auto secs = view->GetSections();
   for (const auto& sec : secs) {
-    if (sec) view->RemoveAutoSection(sec->GetName());
+    if (sec && sec->AutoDefined()) view->RemoveAutoSection(sec->GetName());
   }
   auto segs = view->GetSegments();
   for (const auto& seg : segs) {
-    if (seg) view->RemoveAutoSegment(seg->GetStart(), seg->GetLength());
+    if (seg && seg->IsAutoDefined()) view->RemoveAutoSegment(seg->GetStart(), seg->GetLength());
+  }
+}
+
+void prune_unmapped_auto_artifacts(BinaryView* view) {
+  if (!view) return;
+  auto funcs = view->GetAnalysisFunctionList();
+  for (const auto& fn : funcs) {
+    if (fn && !view->IsValidOffset(fn->GetStart())) {
+      view->RemoveAnalysisFunction(fn, false);
+    }
+  }
+  auto syms = view->GetSymbols();
+  for (const auto& sym : syms) {
+    if (sym && sym->IsAutoDefined() && !view->IsValidOffset(sym->GetAddress())) {
+      view->UndefineAutoSymbol(sym);
+    }
+  }
+  auto dvars = view->GetDataVariables();
+  for (const auto& [addr, dv] : dvars) {
+    if (dv.autoDiscovered && !view->IsValidOffset(addr)) {
+      view->UndefineDataVariable(addr, false);
+    }
   }
 }
 
@@ -354,6 +400,12 @@ void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf,
       view->DefineAutoSymbol(new Symbol(FunctionSymbol, sym.name, addr));
       if (plat) view->AddFunctionForAnalysis(plat, addr);
     } else {
+      if (t == 0 /* STT_NOTYPE */) {
+        if (auto existing = view->GetSymbolByAddress(addr);
+            existing && (existing->GetType() == FunctionSymbol || existing->GetType() == ImportedFunctionSymbol)) {
+          continue;
+        }
+      }
       view->DefineAutoSymbol(new Symbol(DataSymbol, sym.name, addr));
     }
   }

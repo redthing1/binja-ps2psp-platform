@@ -58,7 +58,7 @@ std::vector<VuOverlayEntry> discover_vu_overlays(BinaryView* raw, const Elf32Ima
     }
   }
   const Elf32Shdr* vutext = elf.find_section(".vutext");
-  const uint32_t vutext_end = vutext ? (vutext->sh_addr + vutext->sh_size) : 0;
+  const uint64_t vutext_end = vutext ? (static_cast<uint64_t>(vutext->sh_addr) + vutext->sh_size) : 0u;
 
   if (ovly && ovly->sh_size >= 12 && ovly->sh_offset <= file_len && ovly->sh_size <= file_len - ovly->sh_offset) {
     const Elf32Shdr* ovly_str = elf.find_section(".DVP.ovlystrtab");
@@ -79,9 +79,12 @@ std::vector<VuOverlayEntry> discover_vu_overlays(BinaryView* raw, const Elf32Ima
       const uint32_t lma = rd_u32_le(tp + i * 12 + 4);
       const uint32_t vma = rd_u32_le(tp + i * 12 + 8);
       if (lma == 0) continue;
+      uint64_t foff = 0;
+      if (!elf.vaddr_to_file_off(lma, foff)) continue;
       VuOverlayEntry e;
       e.lma = lma;
       e.vma = vma;
+      e.file_offset = foff;
       if (sp && name_off < slen) {
         const void* nul = std::memchr(sp + name_off, '\0', slen - name_off);
         e.name.assign(sp + name_off, nul ? static_cast<size_t>(static_cast<const char*>(nul) - (sp + name_off))
@@ -89,26 +92,27 @@ std::vector<VuOverlayEntry> discover_vu_overlays(BinaryView* raw, const Elf32Ima
       }
       if (e.name.empty()) e.name = "vu_overlay_" + std::to_string(i);
       e.unit = (e.name.find("vu0") != std::string::npos || e.name.find("VU0") != std::string::npos) ? 0 : 1;
-      elf.vaddr_to_file_off(lma, e.file_offset);
       out.push_back(std::move(e));
     }
 
     // Derive each overlay's exact byte size:
     //   1) matching SHT_DVP_OVERLAY (0x7FFFF421) section sh_size (exact dvp-as size),
     //   2) VIF MPG header immediately preceding lma (file_offset - 4),
-    //   3) fallback to next sorted LMA (or .vutext end), trimming any trailing 8-byte NOP+MPG prefix.
+    //   3) fallback to next sorted LMA (or .vutext end), trimming any trailing 4-byte MPG prefix cleanly.
     std::sort(out.begin(), out.end(), [](const VuOverlayEntry& a, const VuOverlayEntry& b) { return a.lma < b.lma; });
     for (size_t i = 0; i < out.size(); ++i) {
-      uint32_t end_lma = 0;
+      uint64_t end_lma = 0;
       if (i + 1 < out.size()) {
         end_lma = out[i + 1].lma;
       } else if (vutext_end > out[i].lma) {
         end_lma = vutext_end;
       }
-      const uint32_t max_span = (end_lma > out[i].lma) ? ((end_lma - out[i].lma) & ~7u) : 0u;
+      const uint64_t raw_span = (end_lma > out[i].lma) ? (end_lma - out[i].lma) : 0u;
+      const uint32_t max_span = static_cast<uint32_t>(raw_span & ~7ull);
 
       uint32_t exact_sz = 0;
-      if (const Elf32Shdr* osh = elf.find_section(out[i].name); osh && osh->sh_size >= 8) {
+      if (const Elf32Shdr* osh = elf.find_section(out[i].name);
+          osh && osh->sh_type == kShtDvpOverlay && osh->sh_size >= 8) {
         exact_sz = osh->sh_size & ~7u;
       }
       if (exact_sz == 0 && out[i].file_offset >= 4 && out[i].file_offset <= file_len) {
@@ -124,16 +128,16 @@ std::vector<VuOverlayEntry> discover_vu_overlays(BinaryView* raw, const Elf32Ima
       if (exact_sz > 0) {
         if (max_span > 0 && exact_sz > max_span) exact_sz = max_span;
         out[i].size = exact_sz;
-      } else if (max_span > 0) {
-        uint32_t span = max_span;
-        if (i + 1 < out.size() && span > 8 && out[i + 1].file_offset >= 4 && out[i + 1].file_offset <= file_len) {
+      } else if (raw_span >= 8) {
+        uint64_t span = raw_span;
+        if (i + 1 < out.size() && span > 4 && out[i + 1].file_offset >= 4 && out[i + 1].file_offset <= file_len) {
           uint8_t ntb[4];
           if (raw->Read(ntb, out[i + 1].file_offset - 4, 4) == 4 &&
               (((rd_u32_le(ntb) >> 24) & 0x7Fu) == 0x4Au)) {
-            span -= 8u;
+            span -= 4u;
           }
         }
-        out[i].size = span;
+        out[i].size = static_cast<uint32_t>(span & ~7ull);
       }
     }
     return out;
@@ -153,7 +157,7 @@ std::vector<VuOverlayEntry> discover_vu_overlays(BinaryView* raw, const Elf32Ima
       if (num == 0) num = 256;
       const uint32_t bytes = num * 8u;
       const uint32_t load_addr = (code & 0xFFFFu) * 8u;
-      if (load_addr >= 0x4000u || off + 4 + bytes > vlen) continue;
+      if (load_addr + bytes > 0x4000u || off + 4 + bytes > vlen) continue;
       // Validate up to the first 4 VU packets decode cleanly (and aren't all-zero padding).
       const size_t check_pkts = std::min<size_t>(num, 4);
       bool ok = true;
@@ -280,6 +284,10 @@ bool populate_ps2_ee_view(BinaryView* view, bool clear_existing, uint64_t& out_e
   add_unbacked_region_if_free(view, "GS_PRIV", 0x12000000, 0x2000,
                               SegmentReadable | SegmentWritable | SegmentContainsData,
                               ReadWriteDataSectionSemantics);
+
+  if (clear_existing) {
+    prune_unmapped_auto_artifacts(view);
+  }
 
   out_entry = elf.ehdr.e_entry;
   if (backed) return true;

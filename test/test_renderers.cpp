@@ -128,6 +128,21 @@ TEST_CASE("PS2 HLIL ConstantRenderer: Ps2VifCode decodes UNPACK and MSCAL+IRQ") 
   CHECK_MSG(hlil.find("VIF_UNPACK(V4_32, 4, 0x10, FLG)") != std::string::npos,
             "expected VIF_UNPACK in HLIL:\n" << hlil);
   CHECK_MSG(hlil.find("VIF_CMD(MSCAL, 0x20, IRQ)") != std::string::npos, "expected VIF_CMD(MSCAL) in HLIL:\n" << hlil);
+
+  // Verify MPG with num=0, imm=0 (0x4A000000) renders num=256, 0x0 (not bare VIF_CMD(MPG)).
+  const std::vector<uint32_t> mpg_words = {
+      (0x0Fu << 26) | (REG_V0 << 16) | 0x4A00u,
+      (REG_RA << 21) | 0x08u,
+      0u,
+  };
+  auto bv_mpg = make_code_view(plat, 0x00100100, mpg_words);
+  auto fn_mpg = bv_mpg->GetAnalysisFunction(plat, 0x00100100);
+  REQUIRE(fn_mpg != nullptr);
+  fn_mpg->SetUserType(Type::FunctionType(vif_ty, cc, {}));
+  bv_mpg->UpdateAnalysisAndWait();
+  const std::string mpg_hlil = dump_hlil(fn_mpg);
+  CHECK_MSG(mpg_hlil.find("VIF_CMD(MPG, num=256, 0x0)") != std::string::npos,
+            "expected VIF_CMD(MPG, num=256, 0x0) in HLIL:\n" << mpg_hlil);
 }
 
 TEST_CASE("DataRenderers decode Ps2DmaTag, Ps2GifTag, SceModuleInfo, and IopModHeader") {
@@ -307,6 +322,41 @@ TEST_CASE("renderer & workflow hardening: SceResult SSA propagation, no < SCE_ER
             "expected SSA-propagated SCE_ERROR(AUDIO, 0x0001) in caller HLIL:\n" << hlil);
   CHECK_MSG(hlil.find("SCE_ERROR_OK") == std::string::npos,
             "ordered `< 0` / `>= 0` comparison must NOT render SCE_ERROR_OK:\n" << hlil);
+
+  // 1b) Multi-statement caller where SSA def_idx > instructionCount (tests GetExpr() vs old GetInstruction() bug!):
+  //     Adds a dummy loop/stores before calling sceAudioWait so HLIL exprIndex >> instructionCount!
+  const std::vector<uint32_t> psp_multi = {
+      (REG_RA << 21) | 0x08u,                                         // 0x00: stub jr $ra
+      (0x2001u << 6) | 0x0Cu,                                         // 0x04: syscall 0x2001
+      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 0xFFE0u,      // 0x08: addiu $sp, $sp, -32
+      (0x2Bu << 26) | (REG_SP << 21) | (REG_RA << 16) | 28u,          // 0x0C: sw $ra, 28($sp)
+      (0x2Bu << 26) | (REG_SP << 21) | (REG_S0 << 16) | 24u,          // 0x10: sw $s0, 24($sp)
+      (0x2Bu << 26) | (REG_A0 << 21) | (REG_A1 << 16) | 0u,           // 0x14: sw $a1, 0($a0) (adds extra HLIL exprs!)
+      (0x2Bu << 26) | (REG_A0 << 21) | (REG_A2 << 16) | 4u,           // 0x18: sw $a2, 4($a0)
+      (0x03u << 26) | (0x08804000u >> 2),                             // 0x1C: jal stub
+      0u,                                                             // 0x20: nop
+      (0x00u << 26) | (REG_V0 << 21) | (REG_ZERO << 16) | (REG_S0 << 11) | 0x21u,  // 0x24: addu $s0, $v0, $zero
+      (0x2Bu << 26) | (REG_A0 << 21) | (REG_A1 << 16) | 8u,           // 0x28: sw $a1, 8($a0)
+      (0x0Fu << 26) | (REG_T0 << 16) | 0x8026u,                       // 0x2C: lui $t0, 0x8026
+      (0x0Du << 26) | (REG_T0 << 21) | (REG_T0 << 16) | 0x0002u,      // 0x30: ori $t0, $t0, 2
+      (0x04u << 26) | (REG_S0 << 21) | (REG_T0 << 16) | 2u,           // 0x34: beq $s0, $t0, +2 -> 0x40
+      0u,                                                             // 0x38: nop
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 1u,         // 0x3C: addiu $v0, $zero, 1
+      (0x23u << 26) | (REG_SP << 21) | (REG_S0 << 16) | 24u,          // 0x40: lw $s0, 24($sp)
+      (0x23u << 26) | (REG_SP << 21) | (REG_RA << 16) | 28u,          // 0x44: lw $ra, 28($sp)
+      (REG_RA << 21) | 0x08u,                                         // 0x48: jr $ra
+      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 32u,          // 0x4C: addiu $sp, $sp, 32
+  };
+  auto bv_m = make_code_view(psp_plat, 0x08804000, psp_multi);
+  auto stub_m = bv_m->GetAnalysisFunction(psp_plat, 0x08804000);
+  REQUIRE(stub_m != nullptr);
+  stub_m->SetUserType(tb.Finalize());
+  auto caller_m = bv_m->AddFunctionForAnalysis(psp_plat, 0x08804008);
+  REQUIRE(caller_m != nullptr);
+  bv_m->UpdateAnalysisAndWait();
+  const std::string hlil_m = dump_hlil(caller_m);
+  CHECK_MSG(hlil_m.find("SCE_ERROR(AUDIO, 0x0002)") != std::string::npos,
+            "multi-statement SSA exprIndex definition must propagate SceResult:\n" << hlil_m);
 
   // 2) Truncated 28-byte IopModHeader must render cleanly without reading uninitialized stack bytes (ASan check).
   std::vector<uint8_t> short_mod(28, 0);

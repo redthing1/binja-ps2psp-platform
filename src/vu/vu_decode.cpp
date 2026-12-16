@@ -14,8 +14,8 @@ constexpr int32_t sext11(uint32_t v) {
   return (v & 0x400u) ? static_cast<int32_t>(v | 0xFFFFF800u) : static_cast<int32_t>(v);
 }
 
-constexpr uint64_t vu_branch_target(uint64_t addr, int32_t simm11) {
-  const uint64_t mask = vu_mem_mask(addr);
+constexpr uint64_t vu_branch_target(uint64_t addr, int32_t simm11, uint64_t mem_mask) {
+  const uint64_t mask = mem_mask ? mem_mask : vu_mem_mask(addr);
   const uint64_t base = addr & ~mask;
   const int64_t off = static_cast<int64_t>(addr & mask) + 8 + static_cast<int64_t>(simm11) * 8;
   return base | (static_cast<uint64_t>(off) & mask);
@@ -108,7 +108,7 @@ bool decode_upper(uint32_t w, VuUpperInsn& out) {
   }
 }
 
-bool decode_lower(uint32_t w, uint64_t addr, bool i_bit, VuLowerInsn& out) {
+bool decode_lower(uint32_t w, uint64_t addr, bool i_bit, uint64_t mem_mask, VuLowerInsn& out) {
   out = VuLowerInsn{};
   out.raw = w;
   if (i_bit) {
@@ -210,13 +210,13 @@ bool decode_lower(uint32_t w, uint64_t addr, bool i_bit, VuLowerInsn& out) {
     case 0x20:
       out.op = VuLowerOp::B;
       out.simm = sext11(w);
-      out.target = vu_branch_target(addr, out.simm);
+      out.target = vu_branch_target(addr, out.simm, mem_mask);
       out.branch_kind = VuBranchKind::Unconditional;
       return true;
     case 0x21:
       out.op = VuLowerOp::Bal;
       out.simm = sext11(w);
-      out.target = vu_branch_target(addr, out.simm);
+      out.target = vu_branch_target(addr, out.simm, mem_mask);
       out.branch_kind = ((out.it & 15u) == 0) ? VuBranchKind::Unconditional : VuBranchKind::Call;
       return true;
     case 0x24:
@@ -234,37 +234,37 @@ bool decode_lower(uint32_t w, uint64_t addr, bool i_bit, VuLowerInsn& out) {
     case 0x28:
       out.op = VuLowerOp::Ibeq;
       out.simm = sext11(w);
-      out.target = vu_branch_target(addr, out.simm);
+      out.target = vu_branch_target(addr, out.simm, mem_mask);
       out.branch_kind = VuBranchKind::Conditional;
       return true;
     case 0x29:
       out.op = VuLowerOp::Ibne;
       out.simm = sext11(w);
-      out.target = vu_branch_target(addr, out.simm);
+      out.target = vu_branch_target(addr, out.simm, mem_mask);
       out.branch_kind = VuBranchKind::Conditional;
       return true;
     case 0x2C:
       out.op = VuLowerOp::Ibltz;
       out.simm = sext11(w);
-      out.target = vu_branch_target(addr, out.simm);
+      out.target = vu_branch_target(addr, out.simm, mem_mask);
       out.branch_kind = VuBranchKind::Conditional;
       return true;
     case 0x2D:
       out.op = VuLowerOp::Ibgtz;
       out.simm = sext11(w);
-      out.target = vu_branch_target(addr, out.simm);
+      out.target = vu_branch_target(addr, out.simm, mem_mask);
       out.branch_kind = VuBranchKind::Conditional;
       return true;
     case 0x2E:
       out.op = VuLowerOp::Iblez;
       out.simm = sext11(w);
-      out.target = vu_branch_target(addr, out.simm);
+      out.target = vu_branch_target(addr, out.simm, mem_mask);
       out.branch_kind = VuBranchKind::Conditional;
       return true;
     case 0x2F:
       out.op = VuLowerOp::Ibgez;
       out.simm = sext11(w);
-      out.target = vu_branch_target(addr, out.simm);
+      out.target = vu_branch_target(addr, out.simm, mem_mask);
       out.branch_kind = VuBranchKind::Conditional;
       return true;
     default:
@@ -274,11 +274,11 @@ bool decode_lower(uint32_t w, uint64_t addr, bool i_bit, VuLowerInsn& out) {
 
 }  // namespace
 
-bool decode_vu_packet(uint32_t lower_word, uint32_t upper_word, uint64_t addr, VuPacket& out) {
+bool decode_vu_packet(uint32_t lower_word, uint32_t upper_word, uint64_t addr, VuPacket& out, uint64_t mem_mask) {
   out = VuPacket{};
   out.addr = addr;
   if (!decode_upper(upper_word, out.upper)) return false;
-  if (!decode_lower(lower_word, addr, out.upper.i_bit, out.lower)) return false;
+  if (!decode_lower(lower_word, addr, out.upper.i_bit, mem_mask, out.lower)) return false;
 
   if (out.upper.e_bit) {
     // E-bit: executes 1 delay-slot packet (addr + 8), then halts the microprogram.
@@ -304,12 +304,27 @@ uint8_t vu_lower_vi_backup_reg(const VuLowerInsn& lower) {
     case VuLowerOp::Iaddiu:
     case VuLowerOp::Isubiu:
     case VuLowerOp::Mtir:
+    case VuLowerOp::Ilw:
+    case VuLowerOp::Ilwr:
     case VuLowerOp::Sqi:
     case VuLowerOp::Sqd:
+    case VuLowerOp::Fcget:
+    case VuLowerOp::Fsand:
+    case VuLowerOp::Fsor:
+    case VuLowerOp::Fseq:
+    case VuLowerOp::Fmand:
+    case VuLowerOp::Fmor:
+    case VuLowerOp::Fmeq:
+    case VuLowerOp::Xtop:
+    case VuLowerOp::Xitop:
       return static_cast<uint8_t>(lower.it & 15u);
     case VuLowerOp::Lqi:
     case VuLowerOp::Lqd:
       return static_cast<uint8_t>(lower.is & 15u);
+    case VuLowerOp::Fcand:
+    case VuLowerOp::Fceq:
+    case VuLowerOp::Fcor:
+      return 1u;
     default:
       return 0;
   }

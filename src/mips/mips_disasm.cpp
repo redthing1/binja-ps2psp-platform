@@ -465,15 +465,19 @@ void format_mips_insn(MipsProfile profile, const MipsInsn& insn, uint64_t addr, 
       add_mnemonic(tokens, "mfic");
       add_pad(tokens, "mfic");
       add_gpr(tokens, insn.rt);
-      add_sep(tokens);
-      add_gpr(tokens, insn.rd);
+      if (insn.rd != 0) {
+        add_sep(tokens);
+        add_uimm(tokens, insn.rd);
+      }
       break;
     case MipsOp::Mtic:
       add_mnemonic(tokens, "mtic");
       add_pad(tokens, "mtic");
       add_gpr(tokens, insn.rt);
-      add_sep(tokens);
-      add_gpr(tokens, insn.rd);
+      if (insn.rd != 0) {
+        add_sep(tokens);
+        add_uimm(tokens, insn.rd);
+      }
       break;
     case MipsOp::Ext:
       add_mnemonic(tokens, "ext");

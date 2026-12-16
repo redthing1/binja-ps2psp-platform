@@ -161,8 +161,13 @@ void add_unbacked_region_if_free(BinaryNinja::BinaryView* view, const std::strin
 
 // Remove all existing auto-segments and auto-sections (used when finalizing an ELF view cleanly).
 // When `clear_auto_syms_and_funcs` is true (fresh, non-.bndb ELF finalization), also clears
-// pre-finalization functions and auto symbols left at un-rebased addresses by stock ElfView::Init().
+// pre-finalization functions, auto symbols, and auto data variables left at un-rebased addresses
+// by stock ElfView::Init().
 void clear_auto_segments_and_sections(BinaryNinja::BinaryView* view, bool clear_auto_syms_and_funcs = false);
+
+// Prune any analysis functions, auto symbols, and auto data variables pointing to unmapped addresses
+// (e.g. ghost un-rebased `_start` / `.ctors` re-created by stock ElfView::Init() on .bndb reopen).
+void prune_unmapped_auto_artifacts(BinaryNinja::BinaryView* view);
 
 // Import non-empty ELF STT_FUNC / STT_OBJECT symbols into `view`.
 void import_elf_symbols(BinaryNinja::BinaryView* view, BinaryNinja::Platform* plat, const Elf32Image& elf,

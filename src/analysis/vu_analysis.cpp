@@ -14,8 +14,8 @@ namespace {
 
 bool is_vu_nop_packet(uint32_t lo, uint32_t hi) {
   if (lo == 0 && hi == 0) return true;
-  // Never treat [I] (LOI immediate load) or [E] (microprogram halt) packets as skippable NOP padding!
-  if ((hi & 0xC0000000u) != 0) return false;
+  // Never treat any flagged [I/E/M/D/T] packet as skippable NOP padding!
+  if ((hi & 0xF8000000u) != 0) return false;
   const uint32_t hi_no_flags = hi & 0x07FFFFFFu;
   const bool hi_nop = (hi_no_flags == 0x000002FFu);
   const bool lo_nop = (lo == 0x8000033Cu || lo == 0x00000000u);

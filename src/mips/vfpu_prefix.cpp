@@ -38,7 +38,38 @@ VfpuPrefixState unknown_prefix_state() {
   st.spfx_known = false;
   st.tpfx_known = false;
   st.dpfx_known = false;
+  st.spfx_dirty = true;
+  st.tpfx_dirty = true;
+  st.dpfx_dirty = true;
   return st;
+}
+
+using DirtyFlags = std::array<bool, 3>;
+
+struct BlockOutDirty {
+  DirtyFlags taken{false, false, false};
+  DirtyFlags fallthrough{false, false, false};
+  bool operator==(const BlockOutDirty& o) const { return taken == o.taken && fallthrough == o.fallthrough; }
+};
+
+bool merge_dirty_flags(DirtyFlags& dst, const DirtyFlags& src) {
+  bool changed = false;
+  for (size_t k = 0; k < 3; ++k) {
+    if (src[k] && !dst[k]) {
+      dst[k] = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+bool is_never_taken_link(const MipsInsn& mi) {
+  return (mi.op == MipsOp::Bltzal || mi.op == MipsOp::Bltzall) && mi.rs == REG_ZERO;
+}
+
+bool is_pic_get_pc_link(const MipsInsn& mi, uint64_t addr) {
+  return (mi.branch_kind == BranchKind::Call || mi.branch_kind == BranchKind::ConditionalCall) &&
+         mi.target == addr + 8;
 }
 
 // Exact whitelist of Allegrex instructions writing a GPR (no catch-all default!).
@@ -324,6 +355,10 @@ BlockOutStates simulate_block_states(const BlockWords& bw, const VfpuPrefixState
     MipsInsn mi;
     if (decode_mips(MipsProfile::Allegrex, w, addr, mi) && mi.has_delay_slot) {
       if (mi.branch_kind == BranchKind::Call || mi.branch_kind == BranchKind::IndirectCall) {
+        if (is_pic_get_pc_link(mi, addr)) {
+          // PIC get-PC idiom (jal .+8): no external callee runs; delay slot runs on next iteration.
+          continue;
+        }
         if (i + 1 < bw.words.size()) {
           apply_single_vfpu_state(bw.words[i + 1], addr + 4, st);
           ++i;
@@ -333,6 +368,23 @@ BlockOutStates simulate_block_states(const BlockWords& bw, const VfpuPrefixState
         continue;
       }
       if (mi.branch_kind == BranchKind::ConditionalCall) {
+        if (is_never_taken_link(mi)) {
+          // bltzal $zero -> delay executes, no call; bltzall $zero -> delay nullified, no call.
+          if (mi.branch_likely && i + 1 < bw.words.size()) ++i;
+          continue;
+        }
+        if (is_pic_get_pc_link(mi, addr)) {
+          if (!mi.branch_likely || (mi.op == MipsOp::Bgezall && mi.rs == REG_ZERO)) {
+            continue;
+          }
+          VfpuPrefixState before_delay = st;
+          if (i + 1 < bw.words.size()) {
+            apply_single_vfpu_state(bw.words[i + 1], addr + 4, st);
+            ++i;
+          }
+          merge_prefix_state(st, before_delay);
+          continue;
+        }
         VfpuPrefixState before_delay = st;
         if (i + 1 < bw.words.size()) {
           apply_single_vfpu_state(bw.words[i + 1], addr + 4, st);
@@ -387,6 +439,9 @@ BlockOutDefs simulate_block_defs(const BlockWords& bw, const VfpuPrefixState& en
     MipsInsn mi;
     if (decode_mips(MipsProfile::Allegrex, w, addr, mi) && mi.has_delay_slot) {
       if (mi.branch_kind == BranchKind::Call || mi.branch_kind == BranchKind::IndirectCall) {
+        if (is_pic_get_pc_link(mi, addr)) {
+          continue;
+        }
         if (i + 1 < bw.words.size()) {
           apply_single_vfpu_defs(bw.words[i + 1], addr + 4, st, defs, all_defs, non_elidable, record_ctx);
           ++i;
@@ -400,6 +455,24 @@ BlockOutDefs simulate_block_defs(const BlockWords& bw, const VfpuPrefixState& en
         continue;
       }
       if (mi.branch_kind == BranchKind::ConditionalCall) {
+        if (is_never_taken_link(mi)) {
+          if (mi.branch_likely && i + 1 < bw.words.size()) ++i;
+          continue;
+        }
+        if (is_pic_get_pc_link(mi, addr)) {
+          if (!mi.branch_likely || (mi.op == MipsOp::Bgezall && mi.rs == REG_ZERO)) {
+            continue;
+          }
+          VfpuPrefixState before_st = st;
+          DefSets before_defs = defs;
+          if (i + 1 < bw.words.size()) {
+            apply_single_vfpu_defs(bw.words[i + 1], addr + 4, st, defs, all_defs, non_elidable, record_ctx);
+            ++i;
+          }
+          merge_prefix_state(st, before_st);
+          union_def_sets(defs, before_defs);
+          continue;
+        }
         VfpuPrefixState before_st = st;
         DefSets before_defs = defs;
         if (i + 1 < bw.words.size()) {
@@ -434,6 +507,104 @@ BlockOutDefs simulate_block_defs(const BlockWords& bw, const VfpuPrefixState& en
   return out;
 }
 
+void apply_single_vfpu_dirty(uint32_t w, uint64_t addr, DirtyFlags& dirty,
+                             const std::unordered_set<uint64_t>& elided_prefixes, MipsFnCtx* record_ctx) {
+  VfpuDecoded v;
+  if (!decode_vfpu_detailed(w, addr, v)) return;
+  switch (v.prefix_behavior) {
+    case VfpuPrefixBehavior::Preserves:
+      break;
+    case VfpuPrefixBehavior::SetsSpfx:
+      if (!elided_prefixes.count(addr)) dirty[0] = true;
+      break;
+    case VfpuPrefixBehavior::SetsTpfx:
+      if (!elided_prefixes.count(addr)) dirty[1] = true;
+      break;
+    case VfpuPrefixBehavior::SetsDpfx:
+      if (!elided_prefixes.count(addr)) dirty[2] = true;
+      break;
+    case VfpuPrefixBehavior::WritesCtrlReg:
+      if (v.ctrl <= 2) dirty[v.ctrl] = true;
+      break;
+    case VfpuPrefixBehavior::Consumes:
+      if (record_ctx && (dirty[0] || dirty[1] || dirty[2])) {
+        VfpuPrefixState& st = record_ctx->vfpu_prefixes[addr];
+        st.spfx_dirty = st.spfx_dirty || dirty[0];
+        st.tpfx_dirty = st.tpfx_dirty || dirty[1];
+        st.dpfx_dirty = st.dpfx_dirty || dirty[2];
+      }
+      dirty = {false, false, false};
+      break;
+  }
+}
+
+BlockOutDirty simulate_block_dirty(const BlockWords& bw, const DirtyFlags& entry_dirty,
+                                   const std::unordered_set<uint64_t>& elided_prefixes, MipsFnCtx* record_ctx) {
+  DirtyFlags dirty = entry_dirty;
+  BlockOutDirty out{dirty, dirty};
+  bool split_likely = false;
+
+  for (size_t i = 0; i < bw.words.size(); ++i) {
+    const uint64_t addr = bw.start + i * 4;
+    const uint32_t w = bw.words[i];
+    MipsInsn mi;
+    if (decode_mips(MipsProfile::Allegrex, w, addr, mi) && mi.has_delay_slot) {
+      if (mi.branch_kind == BranchKind::Call || mi.branch_kind == BranchKind::IndirectCall) {
+        if (is_pic_get_pc_link(mi, addr)) {
+          continue;
+        }
+        if (i + 1 < bw.words.size()) {
+          apply_single_vfpu_dirty(bw.words[i + 1], addr + 4, dirty, elided_prefixes, record_ctx);
+          ++i;
+        }
+        dirty = {false, false, false};
+        continue;
+      }
+      if (mi.branch_kind == BranchKind::ConditionalCall) {
+        if (is_never_taken_link(mi)) {
+          if (mi.branch_likely && i + 1 < bw.words.size()) ++i;
+          continue;
+        }
+        if (is_pic_get_pc_link(mi, addr)) {
+          if (!mi.branch_likely || (mi.op == MipsOp::Bgezall && mi.rs == REG_ZERO)) {
+            continue;
+          }
+          DirtyFlags before_dirty = dirty;
+          if (i + 1 < bw.words.size()) {
+            apply_single_vfpu_dirty(bw.words[i + 1], addr + 4, dirty, elided_prefixes, record_ctx);
+            ++i;
+          }
+          merge_dirty_flags(dirty, before_dirty);
+          continue;
+        }
+        DirtyFlags before_dirty = dirty;
+        if (i + 1 < bw.words.size()) {
+          apply_single_vfpu_dirty(bw.words[i + 1], addr + 4, dirty, elided_prefixes, record_ctx);
+          ++i;
+        }
+        dirty = mi.branch_likely ? before_dirty : dirty;
+        continue;
+      }
+      if (mi.branch_likely && mi.branch_kind == BranchKind::Conditional && i + 1 < bw.words.size()) {
+        out.fallthrough = dirty;
+        apply_single_vfpu_dirty(bw.words[i + 1], addr + 4, dirty, elided_prefixes, record_ctx);
+        out.taken = dirty;
+        split_likely = true;
+        ++i;
+        continue;
+      }
+      continue;
+    }
+    apply_single_vfpu_dirty(w, addr, dirty, elided_prefixes, record_ctx);
+  }
+
+  if (!split_likely) {
+    out.taken = dirty;
+    out.fallthrough = dirty;
+  }
+  return out;
+}
+
 }  // namespace
 
 void analyze_vfpu_prefixes(BinaryView* view, const std::vector<Ref<BasicBlock>>& blocks, uint64_t entry_addr,
@@ -462,16 +633,28 @@ void analyze_vfpu_prefixes(BinaryView* view, const std::vector<Ref<BasicBlock>>&
     for (size_t i = 0; i < bw.words.size(); ++i) {
       bw.words[i] = read_u32_le(raw + i * 4);
     }
+    // During AnalyzeBasicBlocks (before context.Finalize()), finalized outgoing edges are empty
+    // and CFG successors live in PendingOutgoingEdges — read whichever is populated!
     const auto edges = blk->GetOutgoingEdges();
-    if (edges.empty() || blk->HasUndeterminedOutgoingEdges() || blk->IsFallThroughToFunction()) {
-      bw.has_unresolved_exit = true;
-    }
-    for (const auto& e : edges) {
-      if (e.target) {
-        bw.edges.push_back(EdgeInfo{e.target->GetStart(), e.type});
-      } else {
+    if (!edges.empty()) {
+      for (const auto& e : edges) {
+        if (e.target) {
+          bw.edges.push_back(EdgeInfo{e.target->GetStart(), e.type});
+        } else {
+          bw.has_unresolved_exit = true;
+        }
+      }
+    } else {
+      const auto pending = blk->GetPendingOutgoingEdges();
+      if (pending.empty()) {
         bw.has_unresolved_exit = true;
       }
+      for (const auto& pe : pending) {
+        bw.edges.push_back(EdgeInfo{pe.target, pe.type});
+      }
+    }
+    if (blk->HasUndeterminedOutgoingEdges() || blk->IsFallThroughToFunction()) {
+      bw.has_unresolved_exit = true;
     }
     order.push_back(start);
     bmap.emplace(start, std::move(bw));
@@ -525,8 +708,10 @@ void analyze_vfpu_prefixes(BinaryView* view, const std::vector<Ref<BasicBlock>>&
   run_state_worklist();
 
   // Seed any blocks unreachable from entry (e.g. indirect-jump islands) conservatively with Unknown!
+  std::unordered_set<uint64_t> unreachable_seeds;
   for (uint64_t bstart : order) {
     if (in_state.find(bstart) == in_state.end()) {
+      unreachable_seeds.insert(bstart);
       in_state[bstart] = unknown_prefix_state();
       if (in_queue.insert(bstart).second) worklist.push_back(bstart);
     }
@@ -589,6 +774,38 @@ void analyze_vfpu_prefixes(BinaryView* view, const std::vector<Ref<BasicBlock>>&
     if (non_elidable_defs.find(def) == non_elidable_defs.end()) {
       fn_ctx.elided_prefixes.insert(def);
     }
+  }
+
+  // Pass 4: Forward dirty-register propagation for runtime SPFX/TPFX/DPFX clearing!
+  // Any non-elided vpfx* or mtvc/vmtvc write (or unreachable seed) leaves vfpu_ctrl(0..2) non-default at runtime;
+  // every reachable Consumes site must reset any dirty channel even when the consumer itself folds a known static prefix.
+  std::unordered_map<uint64_t, DirtyFlags> dirty_in;
+  std::unordered_map<uint64_t, BlockOutDirty> dirty_out;
+  for (uint64_t bstart : order) {
+    dirty_in[bstart] = unreachable_seeds.count(bstart) ? DirtyFlags{true, true, true} : DirtyFlags{false, false, false};
+    if (in_queue.insert(bstart).second) worklist.push_back(bstart);
+  }
+  while (!worklist.empty()) {
+    const uint64_t bstart = worklist.front();
+    worklist.pop_front();
+    in_queue.erase(bstart);
+
+    const BlockWords& bw = bmap[bstart];
+    const BlockOutDirty out = simulate_block_dirty(bw, dirty_in[bstart], fn_ctx.elided_prefixes, nullptr);
+    auto oit = dirty_out.find(bstart);
+    if (oit != dirty_out.end() && oit->second == out) continue;
+    dirty_out[bstart] = out;
+
+    for (const auto& edge : bw.edges) {
+      if (bmap.find(edge.target) == bmap.end()) continue;
+      const DirtyFlags& edge_dirty = (edge.type == FalseBranch) ? out.fallthrough : out.taken;
+      if (merge_dirty_flags(dirty_in[edge.target], edge_dirty) && in_queue.insert(edge.target).second) {
+        worklist.push_back(edge.target);
+      }
+    }
+  }
+  for (uint64_t bstart : order) {
+    simulate_block_dirty(bmap[bstart], dirty_in[bstart], fn_ctx.elided_prefixes, &fn_ctx);
   }
 }
 

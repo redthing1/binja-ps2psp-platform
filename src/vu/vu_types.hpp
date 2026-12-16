@@ -182,19 +182,25 @@ struct VuPacket {
   uint64_t effective_target = 0;
 };
 
-// Per-function contextual analysis state for VU0/VU1 (VI_BACKUP hazard + flag liveness tracking).
+// Per-function contextual analysis state for VU0/VU1 (VI_BACKUP hazard + flag liveness + unit mask).
 struct VuFnCtx {
   // Packet addr that writes viK via a VI_BACKUP-eligible op right before a branch at addr+8 testing viK.
   std::unordered_map<uint64_t, uint8_t> vi_backup_save;
   // Branch packet addr whose condition reads the stale (pre-cycle-T-1) value of viK.
   std::unordered_map<uint64_t, uint8_t> vi_backup_use;
+  // Effective micro/data address wrap mask: 0x0FFF for VU0 (4 KiB), 0x3FFF for VU1 (16 KiB).
+  uint32_t mem_mask = 0x3FFFu;
   // Whether any packet in this function reads/writes MAC or Status flags.
   bool uses_mac_flags = false;
   bool uses_status_flags = false;
 };
 
+inline uint64_t vu_effective_mem_mask(uint64_t addr, const VuFnCtx* fn_ctx) {
+  return fn_ctx ? static_cast<uint64_t>(fn_ctx->mem_mask) : vu_mem_mask(addr);
+}
+
 // Helpers shared across decode / disasm / lift / arch.
-bool decode_vu_packet(uint32_t lower_word, uint32_t upper_word, uint64_t addr, VuPacket& out);
+bool decode_vu_packet(uint32_t lower_word, uint32_t upper_word, uint64_t addr, VuPacket& out, uint64_t mem_mask = 0);
 
 // Returns non-zero vi register index (1..15) if this lower op writes viK and triggers VI_BACKUP; 0 otherwise.
 uint8_t vu_lower_vi_backup_reg(const VuLowerInsn& lower);

@@ -53,12 +53,13 @@ ExprId read_vi_for_branch(LowLevelILFunction& il, uint8_t vi, uint8_t stale_vi) 
 }
 
 // Compute VU Data Memory byte address: vu_data_base + (((sext16(vi) + simm) * 16) & mask)
-ExprId vu_mem_addr_base(LowLevelILFunction& il, ExprId vi_expr, int32_t simm, uint64_t pkt_addr) {
+ExprId vu_mem_addr_base(LowLevelILFunction& il, ExprId vi_expr, int32_t simm, uint64_t pkt_addr,
+                        const VuFnCtx* fn_ctx) {
   ExprId idx = il.SignExtend(4, vi_expr);
   if (simm != 0) {
     idx = il.Add(4, idx, il.Const(4, static_cast<uint32_t>(simm)));
   }
-  ExprId off = il.And(4, il.ShiftLeft(4, idx, il.Const(4, 4)), il.Const(4, vu_mem_mask(pkt_addr)));
+  ExprId off = il.And(4, il.ShiftLeft(4, idx, il.Const(4, 4)), il.Const(4, vu_effective_mem_mask(pkt_addr, fn_ctx)));
   return il.Add(4, il.Register(4, VU_REG_DATA_BASE), off);
 }
 
@@ -68,11 +69,38 @@ ExprId vu_mem_lane_addr(LowLevelILFunction& il, ExprId base_expr, uint8_t lane) 
 }
 
 // Compute VU micro-memory byte target from 16-bit packet index vi[is]: base | ((vi[is] * 8) & mask)
-ExprId vu_indirect_target(LowLevelILFunction& il, uint8_t is_vi, uint64_t pkt_addr) {
-  const uint64_t mask = vu_mem_mask(pkt_addr);
+ExprId vu_indirect_target(LowLevelILFunction& il, uint8_t is_vi, uint64_t pkt_addr, const VuFnCtx* fn_ctx) {
+  const uint64_t mask = vu_effective_mem_mask(pkt_addr, fn_ctx);
   const uint64_t base = pkt_addr & ~mask;
   ExprId off = il.And(4, il.ShiftLeft(4, il.ZeroExtend(4, read_vi(il, is_vi)), il.Const(4, 3)), il.Const(4, mask));
   return (base == 0) ? off : il.Or(4, il.Const(4, base), off);
+}
+
+bool vu_delay_writes_vi(const VuPacket* delay_pkt, uint8_t vi_idx) {
+  vi_idx &= 15u;
+  if (!delay_pkt || vi_idx == 0 || delay_pkt->upper.i_bit) return false;
+  if (vu_lower_vi_backup_reg(delay_pkt->lower) == vi_idx) return true;
+  if ((delay_pkt->lower.op == VuLowerOp::Bal || delay_pkt->lower.op == VuLowerOp::Jalr) &&
+      (delay_pkt->lower.it & 15u) == vi_idx) {
+    return true;
+  }
+  return false;
+}
+
+bool vu_delay_clobbers_branch_cond(const VuLowerInsn& br, const VuPacket* delay_pkt) {
+  if (!delay_pkt) return false;
+  switch (br.op) {
+    case VuLowerOp::Ibeq:
+    case VuLowerOp::Ibne:
+      return vu_delay_writes_vi(delay_pkt, br.is) || vu_delay_writes_vi(delay_pkt, br.it);
+    case VuLowerOp::Ibltz:
+    case VuLowerOp::Ibgtz:
+    case VuLowerOp::Iblez:
+    case VuLowerOp::Ibgez:
+      return vu_delay_writes_vi(delay_pkt, br.is);
+    default:
+      return true;
+  }
 }
 
 bool lane_enabled(uint8_t dest, uint8_t lane) { return (dest & (8u >> (lane & 3u))) != 0; }
@@ -459,8 +487,8 @@ struct LowerPlan {
 };
 
 // Emit Lower directly (when `direct == true`) or stage into disjoint typed temps (when `direct == false`).
-LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_suppress_vf, bool track_status,
-                              bool direct, LowLevelILFunction& il) {
+LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuFnCtx* fn_ctx, bool waw_suppress_vf,
+                              bool track_status, bool direct, LowLevelILFunction& il) {
   LowerPlan plan;
 
   auto emit_vi = [&](uint8_t dst_vi, ExprId expr) {
@@ -591,14 +619,14 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_
       if (direct && nlanes == 1) {
         for (uint8_t i = 0; i < 4; ++i) {
           if (lane_enabled(l.dest, i)) {
-            ExprId a = vu_mem_lane_addr(il, vu_mem_addr_base(il, read_vi(il, l.is), l.simm, pkt_addr), i);
+            ExprId a = vu_mem_lane_addr(il, vu_mem_addr_base(il, read_vi(il, l.is), l.simm, pkt_addr, fn_ctx), i);
             il.AddInstruction(il.SetRegister(4, vf_reg(l.it, i), il.Load(4, a)));
           }
         }
         plan.direct_done = true;
         return plan;
       }
-      il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), l.simm, pkt_addr)));
+      il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), l.simm, pkt_addr, fn_ctx)));
       for (uint8_t i = 0; i < 4; ++i) {
         if (lane_enabled(l.dest, i)) {
           il.AddInstruction(il.SetRegister(
@@ -639,14 +667,14 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_
         ExprId dec_vi = il.Sub(2, read_vi(il, base_vi), il.Const(2, 1));
         if (direct) {
           il.AddInstruction(il.SetRegister(2, vi_reg(base_vi), dec_vi));
-          il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr)));
+          il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
         } else {
           il.AddInstruction(il.SetRegister(2, kTempLowerViPost, dec_vi));
           il.AddInstruction(
-              il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, il.Register(2, kTempLowerViPost), 0, pkt_addr)));
+              il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, il.Register(2, kTempLowerViPost), 0, pkt_addr, fn_ctx)));
         }
       } else {
-        il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr)));
+        il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
         if (!direct && base_vi != 0) {
           il.AddInstruction(il.SetRegister(2, kTempLowerViPost, il.Add(2, read_vi(il, base_vi), il.Const(2, 1))));
         }
@@ -677,14 +705,14 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_
       if (direct && lane_count(l.dest) == 1) {
         for (uint8_t i = 0; i < 4; ++i) {
           if (lane_enabled(l.dest, i)) {
-            ExprId a = vu_mem_lane_addr(il, vu_mem_addr_base(il, read_vi(il, l.it), l.simm, pkt_addr), i);
+            ExprId a = vu_mem_lane_addr(il, vu_mem_addr_base(il, read_vi(il, l.it), l.simm, pkt_addr, fn_ctx), i);
             il.AddInstruction(il.Store(4, a, read_vf(il, l.is, i)));
           }
         }
         plan.direct_done = true;
         return plan;
       }
-      il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.it), l.simm, pkt_addr)));
+      il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.it), l.simm, pkt_addr, fn_ctx)));
       if (direct) {
         for (uint8_t i = 0; i < 4; ++i) {
           if (lane_enabled(l.dest, i)) {
@@ -713,18 +741,18 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_
         if (direct) {
           il.AddInstruction(il.SetRegister(2, vi_reg(base_vi), dec_vi));
           if (l.dest != 0) {
-            il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr)));
+            il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
           }
         } else {
           il.AddInstruction(il.SetRegister(2, kTempLowerViPost, dec_vi));
           if (l.dest != 0) {
             il.AddInstruction(
-                il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, il.Register(2, kTempLowerViPost), 0, pkt_addr)));
+                il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, il.Register(2, kTempLowerViPost), 0, pkt_addr, fn_ctx)));
           }
         }
       } else {
         if (l.dest != 0) {
-          il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr)));
+          il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
         }
         if (!direct && base_vi != 0) {
           il.AddInstruction(il.SetRegister(2, kTempLowerViPost, il.Add(2, read_vi(il, base_vi), il.Const(2, 1))));
@@ -763,7 +791,7 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_
       for (uint8_t i = 0; i < 4; ++i) {
         if (lane_enabled(l.dest, i)) chosen = i;
       }
-      ExprId a = vu_mem_lane_addr(il, vu_mem_addr_base(il, read_vi(il, l.is), off, pkt_addr), chosen);
+      ExprId a = vu_mem_lane_addr(il, vu_mem_addr_base(il, read_vi(il, l.is), off, pkt_addr, fn_ctx), chosen);
       emit_vi(dst_vi, il.Load(2, a));
       return plan;
     }
@@ -775,14 +803,14 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_
       if (direct && lane_count(l.dest) == 1) {
         for (uint8_t i = 0; i < 4; ++i) {
           if (lane_enabled(l.dest, i)) {
-            ExprId a = vu_mem_lane_addr(il, vu_mem_addr_base(il, read_vi(il, l.is), off, pkt_addr), i);
+            ExprId a = vu_mem_lane_addr(il, vu_mem_addr_base(il, read_vi(il, l.is), off, pkt_addr, fn_ctx), i);
             il.AddInstruction(il.Store(4, a, il.ZeroExtend(4, read_vi(il, l.it))));
           }
         }
         plan.direct_done = true;
         return plan;
       }
-      il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), off, pkt_addr)));
+      il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), off, pkt_addr, fn_ctx)));
       il.AddInstruction(il.SetRegister(4, kTempLowerF32, il.ZeroExtend(4, read_vi(il, l.it))));
       if (direct) {
         for (uint8_t i = 0; i < 4; ++i) {
@@ -827,7 +855,7 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_
       return plan;
     }
     case VuLowerOp::Sqrt: {
-      ExprId e = il.FloatSqrt(4, read_vf(il, l.it, l.ftf));
+      ExprId e = il.FloatSqrt(4, il.FloatAbs(4, read_vf(il, l.it, l.ftf)));
       if (direct) {
         il.AddInstruction(il.SetRegister(4, VU_REG_Q, e));
         emit_div_status();
@@ -840,7 +868,7 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_
       return plan;
     }
     case VuLowerOp::Rsqrt: {
-      ExprId e = il.FloatDiv(4, read_vf(il, l.is, l.fsf), il.FloatSqrt(4, read_vf(il, l.it, l.ftf)));
+      ExprId e = il.FloatDiv(4, read_vf(il, l.is, l.fsf), il.FloatSqrt(4, il.FloatAbs(4, read_vf(il, l.it, l.ftf))));
       if (direct) {
         il.AddInstruction(il.SetRegister(4, VU_REG_Q, e));
         emit_div_status();
@@ -1007,10 +1035,10 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, bool waw_
     case VuLowerOp::Xitop: emit_vi(l.it, il.Register(2, VU_REG_ITOP)); return plan;
     case VuLowerOp::Xgkick:
       if (direct) {
-        il.AddInstruction(il.Intrinsic({}, VU_INTRIN_XGKICK, {vu_mem_addr_base(il, read_vi(il, l.is), 0, pkt_addr)}));
+        il.AddInstruction(il.Intrinsic({}, VU_INTRIN_XGKICK, {vu_mem_addr_base(il, read_vi(il, l.is), 0, pkt_addr, fn_ctx)}));
         plan.direct_done = true;
       } else {
-        il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), 0, pkt_addr)));
+        il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), 0, pkt_addr, fn_ctx)));
         plan.kind = LowerCommitKind::Xgkick;
       }
       return plan;
@@ -1237,16 +1265,16 @@ void lift_nonbranch_body(const VuPacket& pkt, const VuFnCtx* fn_ctx, LowLevelILF
     // Fast path A: Upper doesn't touch anything Lower reads -> emit Upper directly, then Lower directly!
     const UpperPlan up = emit_or_stage_upper(pkt.upper, track_mac, false, il);
     commit_upper(up, fn_ctx, il);
-    emit_or_stage_lower(pkt.lower, pkt.addr, waw_suppress_lower_vf, track_status, true, il);
+    emit_or_stage_lower(pkt.lower, pkt.addr, fn_ctx, waw_suppress_lower_vf, track_status, true, il);
   } else if (!lower_writes_for_upper && !clip_both) {
     // Fast path B: Lower doesn't touch anything Upper reads -> emit Lower directly first, then Upper directly!
-    emit_or_stage_lower(pkt.lower, pkt.addr, waw_suppress_lower_vf, track_status, true, il);
+    emit_or_stage_lower(pkt.lower, pkt.addr, fn_ctx, waw_suppress_lower_vf, track_status, true, il);
     const UpperPlan up = emit_or_stage_upper(pkt.upper, track_mac, false, il);
     commit_upper(up, fn_ctx, il);
   } else {
     // True cyclic Upper <-> Lower dependency: stage both before committing!
     const UpperPlan up = emit_or_stage_upper(pkt.upper, track_mac, true, il);
-    const LowerPlan lp = emit_or_stage_lower(pkt.lower, pkt.addr, waw_suppress_lower_vf, track_status, false, il);
+    const LowerPlan lp = emit_or_stage_lower(pkt.lower, pkt.addr, fn_ctx, waw_suppress_lower_vf, track_status, false, il);
     commit_upper(up, fn_ctx, il);
     commit_staged_lower(pkt, lp, waw_suppress_lower_vf, track_status, il);
   }
@@ -1279,27 +1307,16 @@ ExprId vu_branch_cond(const VuLowerInsn& l, uint8_t stale_vi, LowLevelILFunction
 }  // namespace
 
 bool lift_vu_packet(const VuPacket& pkt, const VuFnCtx* fn_ctx, LowLevelILFunction& il) {
-  lift_nonbranch_body(pkt, fn_ctx, il);
-  // Context-free branch fallback (outside LiftFunction)
-  if (pkt.upper.e_bit) {
-    il.AddInstruction(il.Return(il.Const(4, 0)));
-  } else if (pkt.effective_branch == VuBranchKind::Return) {
-    il.AddInstruction(il.Return(vu_indirect_target(il, pkt.lower.is, pkt.addr)));
-  } else if (pkt.effective_branch == VuBranchKind::IndirectJump) {
-    il.AddInstruction(il.Jump(vu_indirect_target(il, pkt.lower.is, pkt.addr)));
-  } else if (pkt.effective_branch == VuBranchKind::Unconditional) {
-    emit_jump_to_target(il, pkt.effective_target);
-  } else if (pkt.effective_branch == VuBranchKind::Call) {
-    il.AddInstruction(il.Call(il.ConstPointer(4, pkt.effective_target)));
-  } else if (pkt.effective_branch == VuBranchKind::IndirectCall) {
-    il.AddInstruction(il.Call(vu_indirect_target(il, pkt.lower.is, pkt.addr)));
+  if (pkt.upper.e_bit || pkt.effective_branch != VuBranchKind::None) {
+    return lift_vu_packet_with_delay(pkt, nullptr, fn_ctx, il);
   }
+  lift_nonbranch_body(pkt, fn_ctx, il);
   return true;
 }
 
 bool lift_vu_packet_with_delay(const VuPacket& pkt, const VuPacket* delay_pkt, const VuFnCtx* fn_ctx,
                                LowLevelILFunction& il) {
-  const uint64_t mask = vu_mem_mask(pkt.addr);
+  const uint64_t mask = vu_effective_mem_mask(pkt.addr, fn_ctx);
   const uint64_t fallthrough = (pkt.addr & ~mask) | ((pkt.addr + 16) & mask);
   const uint16_t link_idx = static_cast<uint16_t>((fallthrough & mask) >> 3);
 
@@ -1343,40 +1360,52 @@ bool lift_vu_packet_with_delay(const VuPacket& pkt, const VuPacket* delay_pkt, c
 
     case VuBranchKind::Return:
     case VuBranchKind::IndirectJump: {
-      // Snapshot target byte address (base | ((vi[is] * 8) & mask)) BEFORE upper/delay writes.
-      il.AddInstruction(il.SetRegister(4, kTempBranchTarget, vu_indirect_target(il, pkt.lower.is, pkt.addr)));
+      const bool need_snap = vu_delay_writes_vi(delay_pkt, pkt.lower.is);
+      if (need_snap) {
+        il.AddInstruction(il.SetRegister(4, kTempBranchTarget, vu_indirect_target(il, pkt.lower.is, pkt.addr, fn_ctx)));
+      }
       lift_nonbranch_body(pkt, fn_ctx, il);
       emit_delay();
+      ExprId target = need_snap ? il.Register(4, kTempBranchTarget) : vu_indirect_target(il, pkt.lower.is, pkt.addr, fn_ctx);
       if (pkt.effective_branch == VuBranchKind::Return) {
-        il.AddInstruction(il.Return(il.Register(4, kTempBranchTarget)));
+        il.AddInstruction(il.Return(target));
       } else {
-        il.AddInstruction(il.Jump(il.Register(4, kTempBranchTarget)));
+        il.AddInstruction(il.Jump(target));
       }
       return true;
     }
 
     case VuBranchKind::IndirectCall: {
-      il.AddInstruction(il.SetRegister(4, kTempBranchTarget, vu_indirect_target(il, pkt.lower.is, pkt.addr)));
-      lift_nonbranch_body(pkt, fn_ctx, il);
       const uint8_t link_vi = pkt.lower.it & 15u;
+      const uint8_t src_vi = pkt.lower.is & 15u;
+      const bool need_snap = (link_vi != 0 && link_vi == src_vi) || vu_delay_writes_vi(delay_pkt, src_vi);
+      if (need_snap) {
+        il.AddInstruction(il.SetRegister(4, kTempBranchTarget, vu_indirect_target(il, pkt.lower.is, pkt.addr, fn_ctx)));
+      }
+      lift_nonbranch_body(pkt, fn_ctx, il);
       if (link_vi != 0) {
         il.AddInstruction(il.SetRegister(2, vi_reg(link_vi), il.Const(2, link_idx)));
       }
       emit_delay();
-      il.AddInstruction(il.Call(il.Register(4, kTempBranchTarget)));
+      ExprId target = need_snap ? il.Register(4, kTempBranchTarget) : vu_indirect_target(il, pkt.lower.is, pkt.addr, fn_ctx);
+      il.AddInstruction(il.Call(target));
       return true;
     }
 
     case VuBranchKind::Conditional: {
-      // Snapshot condition BEFORE upper & delay-slot execute (honoring VI_BACKUP stale vi if active!).
-      il.AddInstruction(il.SetRegister(1, kTempBranchCond, il.BoolToInt(1, vu_branch_cond(pkt.lower, stale_vi, il))));
+      const bool need_snap = (stale_vi != 0) || vu_delay_clobbers_branch_cond(pkt.lower, delay_pkt);
+      if (need_snap) {
+        // Snapshot condition BEFORE upper & delay-slot execute (honoring VI_BACKUP stale vi if active!).
+        il.AddInstruction(il.SetRegister(1, kTempBranchCond, il.BoolToInt(1, vu_branch_cond(pkt.lower, stale_vi, il))));
+      }
       lift_nonbranch_body(pkt, fn_ctx, il);
       emit_delay();
       LowLevelILLabel taken_lbl, not_taken_lbl;
       BNLowLevelILLabel* true_existing = safe_label_for_addr(il, pkt.effective_target);
       BNLowLevelILLabel* false_existing = safe_label_for_addr(il, fallthrough);
-      il.AddInstruction(il.If(il.CompareNotEqual(1, il.Register(1, kTempBranchCond), il.Const(1, 0)),
-                              true_existing ? *true_existing : taken_lbl,
+      ExprId cond = need_snap ? il.CompareNotEqual(1, il.Register(1, kTempBranchCond), il.Const(1, 0))
+                              : vu_branch_cond(pkt.lower, 0, il);
+      il.AddInstruction(il.If(cond, true_existing ? *true_existing : taken_lbl,
                               false_existing ? *false_existing : not_taken_lbl));
       if (!true_existing) {
         il.MarkLabel(taken_lbl);

@@ -147,13 +147,13 @@ struct LoadedSeg {
 
 // Helper to read/write inside loaded segments by (seg_index, rel_offset).
 bool seg_read_u32(const std::vector<LoadedSeg>& segs, size_t seg_idx, uint32_t off, uint32_t& out) {
-  if (seg_idx >= segs.size() || off + 4 > segs[seg_idx].data.size()) return false;
+  if (seg_idx >= segs.size() || static_cast<uint64_t>(off) + 4u > segs[seg_idx].data.size()) return false;
   out = rd_u32_le(segs[seg_idx].data.data() + off);
   return true;
 }
 
 bool seg_write_u32(std::vector<LoadedSeg>& segs, size_t seg_idx, uint32_t off, uint32_t val) {
-  if (seg_idx >= segs.size() || off + 4 > segs[seg_idx].data.size()) return false;
+  if (seg_idx >= segs.size() || static_cast<uint64_t>(off) + 4u > segs[seg_idx].data.size()) return false;
   wr_u32_le(segs[seg_idx].data.data() + off, val);
   return true;
 }
@@ -286,13 +286,13 @@ void apply_psp_type_b(const uint8_t* buf, size_t len, size_t rel_seg_idx, bool i
   if (!have(1)) return;
   const uint8_t* flag_table = p;
   const uint8_t flag_table_size = flag_table[0];
-  if (!have(flag_table_size)) return;
+  if (flag_table_size < 1 || !have(flag_table_size)) return;
   p += flag_table_size;
 
   if (!have(1)) return;
   const uint8_t* type_table = p;
   const uint8_t type_table_size = type_table[0];
-  if (!have(type_table_size)) return;
+  if (type_table_size < 1 || !have(type_table_size)) return;
   p += type_table_size;
 
   // uofw reboot.bin special type remapping for sysmem/loadcore
@@ -341,7 +341,7 @@ void apply_psp_type_b(const uint8_t* buf, size_t len, size_t rel_seg_idx, bool i
     if ((flag & 0x06u) == 0x00u) {
       const int32_t signed_cmd = static_cast<int16_t>(cmd);
       const int32_t delta = signed_cmd >> shift_total;
-      rel_base = static_cast<uint32_t>(static_cast<int32_t>(rel_base) + delta);
+      rel_base += static_cast<uint32_t>(delta);
     } else if ((flag & 0x06u) == 0x02u) {
       if (!have(2)) return;
       const int32_t hi = static_cast<int16_t>(cmd) >> shift_total;
@@ -469,14 +469,16 @@ bool populate_psp_view(BinaryView* view, bool clear_existing, uint64_t& out_entr
   uint32_t prx_base = 0;
   if (is_prx) {
     const uint32_t align = (!elf.phdrs.empty() && elf.phdrs[0].p_align > 0x100u &&
+                            elf.phdrs[0].p_align <= 0x100000u &&
                             (elf.phdrs[0].p_align & (elf.phdrs[0].p_align - 1u)) == 0)
                                ? elf.phdrs[0].p_align
                                : 0x100u;
     prx_base = align_up_u32(is_kernel ? kPspKernelDefaultBase : kPspUserDefaultBase, align);
   }
 
+  const uint64_t raw_len = raw->GetLength();
   std::vector<LoadedSeg> segs;
-  uint32_t next_vaddr = prx_base;
+  uint64_t next_vaddr = prx_base;
   for (size_t pi = 0; pi < elf.phdrs.size(); ++pi) {
     const auto& ph = elf.phdrs[pi];
     if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
@@ -484,20 +486,28 @@ bool populate_psp_view(BinaryView* view, bool clear_existing, uint64_t& out_entr
     ls.phdr_index = pi;
     ls.orig_vaddr = ph.p_vaddr;
     if (is_prx) {
-      const uint32_t align = (ph.p_align > 1 && (ph.p_align & (ph.p_align - 1u)) == 0) ? ph.p_align : 16u;
-      const uint32_t cand = prx_base + ph.p_vaddr;
-      ls.mapped_vaddr = (segs.empty() || cand >= next_vaddr) ? cand : align_up_u32(next_vaddr, align);
-      next_vaddr = ls.mapped_vaddr + ph.p_memsz;
+      const uint32_t align = (ph.p_align > 1 && ph.p_align <= 0x100000u &&
+                              (ph.p_align & (ph.p_align - 1u)) == 0)
+                                 ? ph.p_align
+                                 : 16u;
+      const uint64_t cand = static_cast<uint64_t>(prx_base) + ph.p_vaddr;
+      const uint64_t aligned_next = (next_vaddr + (align - 1u)) & ~static_cast<uint64_t>(align - 1u);
+      const uint64_t mapped = (segs.empty() || cand >= next_vaddr) ? cand : aligned_next;
+      if (mapped + ph.p_memsz > 0x100000000ull) continue;
+      ls.mapped_vaddr = static_cast<uint32_t>(mapped);
+      next_vaddr = mapped + ph.p_memsz;
     } else {
       ls.mapped_vaddr = ph.p_vaddr;
     }
-    ls.filesz = ph.p_filesz;
+    const uint64_t eff_filesz = std::min<uint64_t>(
+        std::min<uint64_t>(ph.p_filesz, ph.p_memsz), ph.p_offset < raw_len ? (raw_len - ph.p_offset) : 0u);
+    ls.filesz = static_cast<uint32_t>(eff_filesz);
     ls.memsz = ph.p_memsz;
-    if (ph.p_filesz > 0) {
-      DataBuffer fbuf = raw->ReadBuffer(ph.p_offset, ph.p_filesz);
+    if (is_prx && eff_filesz > 0) {
+      DataBuffer fbuf = raw->ReadBuffer(ph.p_offset, eff_filesz);
       ls.data.assign(static_cast<const uint8_t*>(fbuf.GetData()),
                      static_cast<const uint8_t*>(fbuf.GetData()) + fbuf.GetLength());
-      if (ls.data.size() < ph.p_filesz) ls.data.resize(ph.p_filesz, 0);
+      if (ls.data.size() < eff_filesz) ls.data.resize(static_cast<size_t>(eff_filesz), 0);
     }
     segs.push_back(std::move(ls));
   }
@@ -607,6 +617,10 @@ bool populate_psp_view(BinaryView* view, bool clear_existing, uint64_t& out_entr
                               SegmentReadable | SegmentWritable | SegmentContainsData,
                               ReadWriteDataSectionSemantics);
 
+  if (clear_existing) {
+    prune_unmapped_auto_artifacts(view);
+  }
+
   out_entry = (elf.ehdr.e_entry != 0) ? rebase_vaddr(elf.ehdr.e_entry) : 0;
   if (backed) {
     if (auto md = view->QueryMetadata("ps2psp.entry"); md && md->IsUnsignedInteger()) {
@@ -616,13 +630,14 @@ bool populate_psp_view(BinaryView* view, bool clear_existing, uint64_t& out_entr
   }
 
   view->StoreMetadata("ps2psp.module_base", new Metadata(static_cast<uint64_t>(segs[0].mapped_vaddr)));
+  view->StoreMetadata("ps2psp.is_prx", new Metadata(is_prx));
   data::apply_mmio_table(view, data::psp_mmio_begin(), data::psp_mmio_end());
 
   // Import core PSP SDK typedefs/structs into view so prototypes & HLIL/Data renderers preserve names.
   if (auto libs = plat->GetTypeLibrariesByName("psp-sdk"); !libs.empty()) {
     for (const char* tname :
          {"SceResult", "PspGeCmd", "SceUID", "SceSize", "SceSSize", "SceOff", "SceMode", "SceModuleInfo",
-          "SceKernelThreadInfo", "SceKernelSemaInfo", "SceKernelEventFlagInfo", "SceIoStat", "SceCtrlData",
+          "SceKernelThreadInfo", "SceKernelSemaInfo", "SceIoStat", "SceIoDirent", "SceCtrlData", "SceGeContext",
           "ScePspFVector4", "ScePspFMatrix4"}) {
       QualifiedName qn(tname);
       if (!view->GetTypeByName(qn)) {
@@ -651,7 +666,7 @@ bool populate_psp_view(BinaryView* view, bool clear_existing, uint64_t& out_entr
     if (view->Read(mb, modinfo_vaddr, 52) == 52) {
       uint32_t gp = rd_u32_le(mb + 0x20);
       if (gp != 0) {
-        if (is_prx && gp < segs[0].mapped_vaddr && view->IsValidOffset(rebase_vaddr(gp))) {
+        if (is_prx && gp < segs[0].mapped_vaddr) {
           gp = static_cast<uint32_t>(rebase_vaddr(gp));
         }
         view->StoreMetadata("ps2psp.gp", new Metadata(static_cast<uint64_t>(gp)));
@@ -703,7 +718,7 @@ void resolve_psp_module_tables(BinaryView* view, Platform* plat, uint64_t modinf
     }
   }
 
-  // Resolve module load base from metadata (never view->GetSegments()[0] which hits PSP_SCRATCHPAD 0x00010000!).
+  // Resolve module load base and PRX status from metadata (never view->GetSegments()[0] which hits PSP_SCRATCHPAD!).
   uint64_t module_base = 0;
   if (auto md = view->QueryMetadata("ps2psp.module_base"); md && md->IsUnsignedInteger()) {
     module_base = md->GetUnsignedInteger();
@@ -715,12 +730,15 @@ void resolve_psp_module_tables(BinaryView* view, Platform* plat, uint64_t modinf
       }
     }
   }
+  bool is_prx = true;
+  if (auto md = view->QueryMetadata("ps2psp.is_prx"); md && md->IsBoolean()) {
+    is_prx = md->GetBoolean();
+  }
   auto fix_ptr = [&](uint32_t raw_ptr) -> uint64_t {
     if (raw_ptr == 0) return 0;
-    if (module_base != 0 && raw_ptr < module_base && view->IsValidOffset(module_base + raw_ptr)) {
+    if (is_prx && module_base != 0 && raw_ptr < module_base && view->IsValidOffset(module_base + raw_ptr)) {
       return module_base + raw_ptr;
     }
-    if (view->IsValidOffset(raw_ptr)) return raw_ptr;
     return raw_ptr;
   };
 
@@ -758,9 +776,9 @@ void resolve_psp_module_tables(BinaryView* view, Platform* plat, uint64_t modinf
             if (!resolved.empty()) {
               sym_name.assign(resolved.data(), resolved.size());
             } else {
-              char buf[64];
-              std::snprintf(buf, sizeof(buf), "%s_%08X", lib_name.empty() ? "export" : lib_name.c_str(), nid);
-              sym_name = buf;
+              char nid_hex[16];
+              std::snprintf(nid_hex, sizeof(nid_hex), "_%08X", nid);
+              sym_name = (lib_name.empty() ? std::string("export") : lib_name) + nid_hex;
             }
 
             if (i < fcount && view->IsOffsetExecutable(target)) {
@@ -812,9 +830,9 @@ void resolve_psp_module_tables(BinaryView* view, Platform* plat, uint64_t modinf
             if (!resolved.empty()) {
               sym_name.assign(resolved.data(), resolved.size());
             } else {
-              char buf[80];
-              std::snprintf(buf, sizeof(buf), "%s_%08X", lib_name.empty() ? "unk" : lib_name.c_str(), nid);
-              sym_name = buf;
+              char nid_hex[16];
+              std::snprintf(nid_hex, sizeof(nid_hex), "_%08X", nid);
+              sym_name = (lib_name.empty() ? std::string("unk") : lib_name) + nid_hex;
             }
 
             Ref<Symbol> sym = new Symbol(ImportedFunctionSymbol, sym_name, stub_addr);

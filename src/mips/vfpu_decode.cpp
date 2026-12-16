@@ -366,8 +366,14 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
         case 1: out.op = VfpuOp::Vdot; return true;
         case 2: out.op = VfpuOp::Vscl; return true;
         case 4: out.op = VfpuOp::Vhdp; return true;
-        case 5: out.op = VfpuOp::Vcrs; return true;
-        case 6: out.op = VfpuOp::Vdet; return true;
+        case 5:
+          if (out.size != VfpuSize::T) return false;
+          out.op = VfpuOp::Vcrs;
+          return true;
+        case 6:
+          if (out.size != VfpuSize::P) return false;
+          out.op = VfpuOp::Vdet;
+          return true;
         default: return false;
       }
     }
@@ -418,33 +424,84 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
             case 0x01: out.op = VfpuOp::VrndI; return true;
             case 0x02: out.op = VfpuOp::VrndF1; return true;
             case 0x03: out.op = VfpuOp::VrndF2; return true;
-            case 0x12: out.op = VfpuOp::Vf2h; return true;
-            case 0x13: out.op = VfpuOp::Vh2f; return true;
+            case 0x12:
+              if (out.size != VfpuSize::P && out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vf2h;
+              return true;
+            case 0x13:
+              if (out.size != VfpuSize::S && out.size != VfpuSize::P) return false;
+              out.op = VfpuOp::Vh2f;
+              return true;
             case 0x16: out.op = VfpuOp::Vsbz; return true;
             case 0x17: out.op = VfpuOp::Vlgb; return true;
-            case 0x18: out.op = VfpuOp::Vuc2i; return true;
-            case 0x19: out.op = VfpuOp::Vc2i; return true;
-            case 0x1A: out.op = VfpuOp::Vus2i; return true;
-            case 0x1B: out.op = VfpuOp::Vs2i; return true;
-            case 0x1C: out.op = VfpuOp::Vi2uc; return true;
-            case 0x1D: out.op = VfpuOp::Vi2c; return true;
-            case 0x1E: out.op = VfpuOp::Vi2us; return true;
-            case 0x1F: out.op = VfpuOp::Vi2s; return true;
+            case 0x18:
+              if (out.size != VfpuSize::S) return false;
+              out.op = VfpuOp::Vuc2i;
+              return true;
+            case 0x19:
+              if (out.size != VfpuSize::S) return false;
+              out.op = VfpuOp::Vc2i;
+              return true;
+            case 0x1A:
+              if (out.size != VfpuSize::S && out.size != VfpuSize::P) return false;
+              out.op = VfpuOp::Vus2i;
+              return true;
+            case 0x1B:
+              if (out.size != VfpuSize::S && out.size != VfpuSize::P) return false;
+              out.op = VfpuOp::Vs2i;
+              return true;
+            case 0x1C:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vi2uc;
+              return true;
+            case 0x1D:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vi2c;
+              return true;
+            case 0x1E:
+              if (out.size != VfpuSize::P && out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vi2us;
+              return true;
+            case 0x1F:
+              if (out.size != VfpuSize::P && out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vi2s;
+              return true;
             default: return false;
           }
         }
         case 0x02: {  // VFPU9
           switch (rt) {
-            case 0x00: out.op = VfpuOp::Vsrt1; return true;
-            case 0x01: out.op = VfpuOp::Vsrt2; return true;
-            case 0x02: out.op = VfpuOp::Vbfy1; return true;
-            case 0x03: out.op = VfpuOp::Vbfy2; return true;
+            case 0x00:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vsrt1;
+              return true;
+            case 0x01:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vsrt2;
+              return true;
+            case 0x02:
+              if (out.size != VfpuSize::P && out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vbfy1;
+              return true;
+            case 0x03:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vbfy2;
+              return true;
             case 0x04: out.op = VfpuOp::Vocp; return true;
-            case 0x05: out.op = VfpuOp::Vsocp; return true;
+            case 0x05:
+              if (out.size != VfpuSize::S && out.size != VfpuSize::P) return false;
+              out.op = VfpuOp::Vsocp;
+              return true;
             case 0x06: out.op = VfpuOp::Vfad; return true;
             case 0x07: out.op = VfpuOp::Vavg; return true;
-            case 0x08: out.op = VfpuOp::Vsrt3; return true;
-            case 0x09: out.op = VfpuOp::Vsrt4; return true;
+            case 0x08:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vsrt3;
+              return true;
+            case 0x09:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vsrt4;
+              return true;
             case 0x0A: out.op = VfpuOp::Vsgn; return true;
             case 0x10:
               out.op = VfpuOp::Vmfvc;
@@ -459,9 +516,18 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
               out.prefix_behavior =
                   (out.ctrl <= 2) ? VfpuPrefixBehavior::WritesCtrlReg : VfpuPrefixBehavior::Preserves;
               return true;
-            case 0x19: out.op = VfpuOp::Vt4444; return true;
-            case 0x1A: out.op = VfpuOp::Vt5551; return true;
-            case 0x1B: out.op = VfpuOp::Vt5650; return true;
+            case 0x19:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vt4444;
+              return true;
+            case 0x1A:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vt5551;
+              return true;
+            case 0x1B:
+              if (out.size != VfpuSize::Q) return false;
+              out.op = VfpuOp::Vt5650;
+              return true;
             default: return false;
           }
         }
@@ -579,15 +645,21 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
     }
 
     case 0x3F: {  // vnop / vsync / vflush (0xFFFFxxxx preserves prefixes!)
-      out.prefix_behavior = ((word >> 16) == 0xFFFFu) ? VfpuPrefixBehavior::Preserves : VfpuPrefixBehavior::Consumes;
+      if ((word >> 16) != 0xFFFFu) return false;
+      out.prefix_behavior = VfpuPrefixBehavior::Preserves;
       if (word == 0xFFFF0000u) {
         out.op = VfpuOp::Vnop;
-      } else if (word == 0xFFFF0320u) {
-        out.op = VfpuOp::Vsync;
-      } else {
-        out.op = VfpuOp::Vflush;
+        return true;
       }
-      return true;
+      if (word == 0xFFFF0320u) {
+        out.op = VfpuOp::Vsync;
+        return true;
+      }
+      if (word == 0xFFFF040Du) {
+        out.op = VfpuOp::Vflush;
+        return true;
+      }
+      return false;
     }
 
     default:

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "data/mmio_tables.hpp"
@@ -50,9 +51,11 @@ bool is_ps2_iop_irx(BinaryView* raw) {
     const uint64_t need = static_cast<uint64_t>(ehdr.e_phnum) * ehdr.e_phentsize;
     if (ehdr.e_phoff <= raw->GetLength() && need <= raw->GetLength() - ehdr.e_phoff) {
       DataBuffer buf = raw->ReadBuffer(ehdr.e_phoff, need);
-      const auto* p = static_cast<const uint8_t*>(buf.GetData());
-      for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
-        if (rd_u32_le(p + static_cast<size_t>(i) * ehdr.e_phentsize) == kPtSceIopMod) return true;
+      if (buf.GetLength() >= need) {
+        const auto* p = static_cast<const uint8_t*>(buf.GetData());
+        for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
+          if (rd_u32_le(p + static_cast<size_t>(i) * ehdr.e_phentsize) == kPtSceIopMod) return true;
+        }
       }
     }
   }
@@ -123,11 +126,6 @@ struct IopLoadedSeg {
   std::vector<uint8_t> data;
 };
 
-uint32_t align_up_u32(uint32_t v, uint32_t a) {
-  if (a <= 1) return v;
-  return (v + (a - 1u)) & ~(a - 1u);
-}
-
 bool find_iop_seg_for_orig(const std::vector<IopLoadedSeg>& segs, uint32_t orig_vaddr, size_t& out_si,
                            uint32_t& out_off) {
   for (size_t i = 0; i < segs.size(); ++i) {
@@ -141,9 +139,18 @@ bool find_iop_seg_for_orig(const std::vector<IopLoadedSeg>& segs, uint32_t orig_
   return false;
 }
 
-void apply_irx_relocations(BinaryView* raw, const Elf32Image& elf, uint32_t delta, std::vector<IopLoadedSeg>& segs) {
+void apply_irx_relocations(BinaryView* raw, const Elf32Image& elf,
+                           const std::function<uint64_t(uint32_t)>& rebase_vaddr,
+                           std::vector<IopLoadedSeg>& segs) {
   const uint64_t file_len = raw->GetLength();
-  if (delta == 0) return;
+  bool any_rebased = false;
+  for (const auto& ls : segs) {
+    if (ls.mapped_vaddr != ls.orig_vaddr) {
+      any_rebased = true;
+      break;
+    }
+  }
+  if (!any_rebased) return;
 
   for (const auto& sh : elf.shdrs) {
     if (sh.sh_type != kShtRel || sh.sh_size < 8) continue;
@@ -173,16 +180,17 @@ void apply_irx_relocations(BinaryView* raw, const Elf32Image& elf, uint32_t delt
           addend = rd_u32_le(rp + (i + 1) * entsize + 0);
           ++i;
         }
-        const uint32_t full = delta + addend;
+        const uint32_t full = static_cast<uint32_t>(rebase_vaddr(addend));
         const uint16_t hi16 = static_cast<uint16_t>((full + 0x8000u) >> 16);
         size_t si = 0;
         uint32_t start_off = 0;
         if (!find_iop_seg_for_orig(segs, r_off, si, start_off)) continue;
         auto& image = segs[si].data;
         int64_t cur_off = static_cast<int64_t>(start_off);
-        // Guard loop count to avoid infinite loops on malformed input.
+        std::unordered_set<int64_t> visited;
         for (int guard = 0; guard < 4096; ++guard) {
           if (cur_off < 0 || static_cast<uint64_t>(cur_off) + 4 > image.size()) break;
+          if (!visited.insert(cur_off).second) break;
           const uint32_t word = rd_u32_le(image.data() + cur_off);
           const int32_t link_insns = sext16(word & 0xFFFFu);
           wr_u32_le(image.data() + cur_off, (word & 0xFFFF0000u) | hi16);
@@ -200,16 +208,18 @@ void apply_irx_relocations(BinaryView* raw, const Elf32Image& elf, uint32_t delt
 
       switch (r_type) {
         case kRMips16: {
-          const uint32_t v = static_cast<uint32_t>(sext16(word & 0xFFFFu)) + delta;
+          const uint32_t orig_v = static_cast<uint32_t>(sext16(word & 0xFFFFu));
+          const uint32_t v = static_cast<uint32_t>(rebase_vaddr(orig_v));
           wr_u32_le(image.data() + off, (word & 0xFFFF0000u) | (v & 0xFFFFu));
           break;
         }
         case kRMips32:
-          wr_u32_le(image.data() + off, word + delta);
+          wr_u32_le(image.data() + off, static_cast<uint32_t>(rebase_vaddr(word)));
           break;
         case kRMips26: {
-          const uint32_t tgt = ((word & 0x03FFFFFFu) + (delta >> 2)) & 0x03FFFFFFu;
-          wr_u32_le(image.data() + off, (word & 0xFC000000u) | tgt);
+          const uint32_t orig_tgt = (word & 0x03FFFFFFu) << 2;
+          const uint32_t new_tgt = (static_cast<uint32_t>(rebase_vaddr(orig_tgt)) >> 2) & 0x03FFFFFFu;
+          wr_u32_le(image.data() + off, (word & 0xFC000000u) | new_tgt);
           break;
         }
         case kRMipsHi16:
@@ -217,17 +227,23 @@ void apply_irx_relocations(BinaryView* raw, const Elf32Image& elf, uint32_t delt
           break;
         case kRMipsLo16: {
           const int32_t orig_lo = sext16(word & 0xFFFFu);
+          uint32_t new_full_for_lo = 0;
+          bool have_hi = false;
           for (const auto& [hsi, hi_off] : pending_hi16) {
             auto& himg = segs[hsi].data;
             if (hi_off + 4 > himg.size()) continue;
             const uint32_t hw = rd_u32_le(himg.data() + hi_off);
             const uint32_t orig_full = ((hw & 0xFFFFu) << 16) + static_cast<uint32_t>(orig_lo);
-            const uint32_t new_full = orig_full + delta;
+            const uint32_t new_full = static_cast<uint32_t>(rebase_vaddr(orig_full));
+            new_full_for_lo = new_full;
+            have_hi = true;
             const uint16_t new_hi = static_cast<uint16_t>((new_full + 0x8000u) >> 16);
             wr_u32_le(himg.data() + hi_off, (hw & 0xFFFF0000u) | new_hi);
           }
           pending_hi16.clear();
-          const uint16_t new_lo = static_cast<uint16_t>((word + delta) & 0xFFFFu);
+          const uint16_t new_lo = have_hi
+                                      ? static_cast<uint16_t>(new_full_for_lo & 0xFFFFu)
+                                      : static_cast<uint16_t>(rebase_vaddr(word & 0xFFFFu) & 0xFFFFu);
           wr_u32_le(image.data() + off, (word & 0xFFFF0000u) | new_lo);
           break;
         }
@@ -284,10 +300,11 @@ bool populate_ps2_iop_view(BinaryView* view, bool clear_existing, uint64_t& out_
   }
 
   const IopModInfo mod = parse_iopmod(raw, elf);
+  const uint64_t raw_len = raw->GetLength();
   std::vector<IopLoadedSeg> segs;
   uint32_t base = 0;
   uint32_t rebase = 0;
-  uint32_t next_vaddr = 0;
+  uint64_t next_vaddr = 0;
   for (size_t pi = 0; pi < elf.phdrs.size(); ++pi) {
     const auto& ph = elf.phdrs[pi];
     if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
@@ -299,25 +316,32 @@ bool populate_ps2_iop_view(BinaryView* view, bool clear_existing, uint64_t& out_
       base = (ph.p_vaddr == 0) ? 0x00010000u : ph.p_vaddr;
       rebase = base - ph.p_vaddr;
       ls.mapped_vaddr = base;
+      next_vaddr = static_cast<uint64_t>(base) + ph.p_memsz;
     } else {
-      const uint32_t align = (ph.p_align > 1 && (ph.p_align & (ph.p_align - 1u)) == 0) ? ph.p_align : 16u;
-      const uint32_t cand = ph.p_vaddr + rebase;
-      ls.mapped_vaddr = (cand >= next_vaddr) ? cand : align_up_u32(next_vaddr, align);
+      const uint32_t align = (ph.p_align > 1 && ph.p_align <= 0x100000u &&
+                              (ph.p_align & (ph.p_align - 1u)) == 0)
+                                 ? ph.p_align
+                                 : 16u;
+      const uint64_t cand = static_cast<uint64_t>(ph.p_vaddr) + rebase;
+      const uint64_t aligned_next = (next_vaddr + (align - 1u)) & ~static_cast<uint64_t>(align - 1u);
+      const uint64_t mapped = (cand >= next_vaddr) ? cand : aligned_next;
+      if (mapped + ph.p_memsz > 0x100000000ull) continue;
+      ls.mapped_vaddr = static_cast<uint32_t>(mapped);
+      next_vaddr = mapped + ph.p_memsz;
     }
-    next_vaddr = ls.mapped_vaddr + ph.p_memsz;
-    ls.filesz = ph.p_filesz;
+    const uint64_t eff_filesz = std::min<uint64_t>(
+        std::min<uint64_t>(ph.p_filesz, ph.p_memsz), ph.p_offset < raw_len ? (raw_len - ph.p_offset) : 0u);
+    ls.filesz = static_cast<uint32_t>(eff_filesz);
     ls.memsz = ph.p_memsz;
-    if (ph.p_filesz > 0) {
-      DataBuffer fbuf = raw->ReadBuffer(ph.p_offset, ph.p_filesz);
+    if (eff_filesz > 0) {
+      DataBuffer fbuf = raw->ReadBuffer(ph.p_offset, eff_filesz);
       ls.data.assign(static_cast<const uint8_t*>(fbuf.GetData()),
                      static_cast<const uint8_t*>(fbuf.GetData()) + fbuf.GetLength());
-      if (ls.data.size() < ph.p_filesz) ls.data.resize(ph.p_filesz, 0);
+      if (ls.data.size() < eff_filesz) ls.data.resize(static_cast<size_t>(eff_filesz), 0);
     }
     segs.push_back(std::move(ls));
   }
   if (segs.empty()) return false;
-
-  apply_irx_relocations(raw, elf, rebase, segs);
 
   auto rebase_vaddr = [&](uint32_t orig_v) -> uint64_t {
     for (const auto& ls : segs) {
@@ -332,6 +356,8 @@ bool populate_ps2_iop_view(BinaryView* view, bool clear_existing, uint64_t& out_
     }
     return static_cast<uint64_t>(orig_v) + rebase;
   };
+
+  apply_irx_relocations(raw, elf, rebase_vaddr, segs);
 
   // Build precise per-section permission ranges so .text stays RX (non-writable), .rodata stays R,
   // and .data stays RW (non-executable).
@@ -418,6 +444,10 @@ bool populate_ps2_iop_view(BinaryView* view, bool clear_existing, uint64_t& out_
                               SegmentReadable | SegmentWritable | SegmentContainsData,
                               ReadWriteDataSectionSemantics);
 
+  if (clear_existing) {
+    prune_unmapped_auto_artifacts(view);
+  }
+
   out_entry = 0;
   if (mod.valid && mod.entry != 0xFFFFFFFFu) {
     out_entry = rebase_vaddr(mod.entry);
@@ -440,9 +470,9 @@ bool populate_ps2_iop_view(BinaryView* view, bool clear_existing, uint64_t& out_
   if (auto libs = plat->GetTypeLibrariesByName("ps2-iop-sdk"); !libs.empty()) {
     for (const char* tname :
          {"iop_library_t", "iop_thread_t", "iop_thread_info_t", "iop_sema_t", "iop_sema_info_t",
-          "iop_event_t", "iop_event_info_t", "iop_mbx_t", "iop_mbx_status_t", "SifDmaTransfer_t",
-          "SifRpcHeader_t", "SifRpcClientData_t", "SifRpcServerData_t", "SifRpcDataQueue_t",
-          "IopModHeader"}) {
+          "iop_event_t", "iop_event_info_t", "iop_mbx_t", "iop_mbx_status_t", "iop_sys_clock_t",
+          "SifDmaTransfer_t", "SifRpcHeader_t", "SifRpcClientData_t", "SifRpcServerData_t",
+          "SifRpcDataQueue_t", "IopModHeader"}) {
       QualifiedName qn(tname);
       if (!view->GetTypeByName(qn)) {
         if (Ref<Type> t = libs[0]->GetNamedType(qn)) {
@@ -457,7 +487,9 @@ bool populate_ps2_iop_view(BinaryView* view, bool clear_existing, uint64_t& out_
 
   if (out_entry != 0 && view->IsValidOffset(out_entry)) {
     view->StoreMetadata("ps2psp.entry", new Metadata(out_entry));
-    view->DefineAutoSymbol(new Symbol(FunctionSymbol, "_start", out_entry));
+    if (!view->GetSymbolByAddress(out_entry)) {
+      view->DefineAutoSymbol(new Symbol(FunctionSymbol, "_start", out_entry));
+    }
     view->AddEntryPointForAnalysis(plat, out_entry);
   }
 

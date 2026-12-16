@@ -749,4 +749,36 @@ TEST_CASE("loader hardening: per-section RX/RW perms under RWX PT_LOAD, multi-se
   REQUIRE(iexit != nullptr);
   CHECK(!iexit->CanReturn().GetValue());
   CHECK(!iexit->IsPure().GetValue());
+
+  // 4) Malformed PRX Type A r_off = 0xFFFFFFFC must not wrap/OOB (ASan check) AND small PRX gp >= filesz rebases!
+  SynthElf prx2;
+  prx2.bytes.resize(0x0C, 0);
+  const uint32_t p2_off = 0x80;
+  // +0x00: jr $ra; nop
+  push_u32(prx2.bytes, (REG_RA << 21) | 0x08u);
+  push_u32(prx2.bytes, 0u);
+  // +0x08: SceModuleInfo (52 bytes) with gp_value = 0x8000 (past 0x3C filesz, valid via 0x8000-offset convention!)
+  const uint32_t mi_off = p2_off + 8u;
+  push_u32(prx2.bytes, 0x01010000u);  // attr=0, ver=1.1
+  const char mname[28] = "small_prx";
+  prx2.bytes.insert(prx2.bytes.end(), mname, mname + 28);
+  push_u32(prx2.bytes, 0x8000u);  // gp_value = 0x8000 (un-rebased!)
+  push_u32(prx2.bytes, 0u);       // ent_top
+  push_u32(prx2.bytes, 0u);       // ent_end
+  push_u32(prx2.bytes, 0u);       // stub_top
+  push_u32(prx2.bytes, 0u);       // stub_end
+  const uint32_t p2_sz = static_cast<uint32_t>(prx2.bytes.size() - 0x0C);
+  // Malformed Type A reloc with r_off = 0xFFFFFFFC (would overflow uint32_t off + 4 == 0!)
+  const uint32_t bad_rel_off = 0x74 + static_cast<uint32_t>(prx2.bytes.size());
+  push_u32(prx2.bytes, 0xFFFFFFFCu);
+  push_u32(prx2.bytes, 2u);  // R_MIPS_32, ofs_seg=0, addr_seg=0
+  prx2.phdrs.push_back({kPtLoad, p2_off, 0, mi_off, p2_sz, p2_sz, kPfR | kPfX, 0x100});
+  prx2.phdrs.push_back({kPtPspRel1, bad_rel_off, 0, 0, 8, 0, kPfR, 4});
+  auto prx2_blob = prx2.finalize(kElfEtScePrx, 0, 0x10A23001u);
+  auto pbv2 = open_bytes_auto(prx2_blob, "PSP");
+  REQUIRE(pbv2 != nullptr);
+  auto gp2 = pbv2->QueryMetadata("ps2psp.gp");
+  REQUIRE(gp2 && gp2->IsUnsignedInteger());
+  CHECK_MSG(gp2->GetUnsignedInteger() == 0x0880C000u,
+            "small PRX gp_value 0x8000 must still rebase to 0x0880C000, got 0x" << std::hex << gp2->GetUnsignedInteger());
 }

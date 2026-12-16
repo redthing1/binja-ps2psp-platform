@@ -27,6 +27,21 @@ bool is_status_op(VuLowerOp op) {
   return op == VuLowerOp::Fseq || op == VuLowerOp::Fsand || op == VuLowerOp::Fsor || op == VuLowerOp::Fsset;
 }
 
+uint32_t resolve_vu_mem_mask(BinaryView* view, Platform* platform, uint64_t fallback_addr) {
+  if (platform && platform->GetName() == "ps2-vu0") return 0x0FFFu;
+  if (platform && platform->GetName() == "ps2-vu1") return 0x3FFFu;
+  if (view) {
+    if (Ref<Platform> dp = view->GetDefaultPlatform()) {
+      if (dp->GetName() == "ps2-vu0") return 0x0FFFu;
+      if (dp->GetName() == "ps2-vu1") return 0x3FFFu;
+    }
+    if (Ref<Metadata> md = view->QueryMetadata("ps2psp.vu_unit"); md && md->IsUnsignedInteger()) {
+      return (md->GetUnsignedInteger() == 0) ? 0x0FFFu : 0x3FFFu;
+    }
+  }
+  return static_cast<uint32_t>(vu_mem_mask(fallback_addr));
+}
+
 void scan_block_for_vu_context(uint64_t start, const uint8_t* bytes, size_t len, VuFnCtx& ctx) {
   uint8_t prev_vi_backup = 0;
   uint64_t prev_addr = 0;
@@ -34,7 +49,7 @@ void scan_block_for_vu_context(uint64_t start, const uint8_t* bytes, size_t len,
   for (size_t off = 0; off + 8 <= len; off += 8) {
     const uint64_t addr = start + off;
     VuPacket pkt;
-    if (!decode_vu_packet(read_u32_le(bytes + off), read_u32_le(bytes + off + 4), addr, pkt)) {
+    if (!decode_vu_packet(read_u32_le(bytes + off), read_u32_le(bytes + off + 4), addr, pkt, ctx.mem_mask)) {
       prev_vi_backup = 0;
       next_is_branch_delay = false;
       continue;
@@ -65,9 +80,12 @@ void scan_block_for_vu_context(uint64_t start, const uint8_t* bytes, size_t len,
   }
 }
 
-std::unique_ptr<VuFnCtx> build_vu_fn_context(BinaryView* view, const std::vector<Ref<BasicBlock>>& blocks,
+std::unique_ptr<VuFnCtx> build_vu_fn_context(BinaryView* view, Platform* platform,
+                                             const std::vector<Ref<BasicBlock>>& blocks,
                                              const Ref<LifterInstructionData>& lifterData) {
   auto ctx = std::make_unique<VuFnCtx>();
+  const uint64_t base_addr = blocks.empty() ? 0 : blocks[0]->GetStart();
+  ctx->mem_mask = resolve_vu_mem_mask(view, platform, base_addr);
   for (const auto& blk : blocks) {
     const uint64_t start = blk->GetStart();
     const uint64_t end = blk->GetEnd();
@@ -280,7 +298,9 @@ bool VuArchitecture::GetInstructionTextWithContext(const uint8_t* data, uint64_t
                                                    VuFnCtx* context, std::vector<InstructionTextToken>& result) {
   if (len < 8) return false;
   VuPacket pkt;
-  if (!decode_vu_packet(read_u32_le(data), read_u32_le(data + 4), addr, pkt)) return false;
+  if (!decode_vu_packet(read_u32_le(data), read_u32_le(data + 4), addr, pkt, context ? context->mem_mask : 0)) {
+    return false;
+  }
   len = 8;
   format_vu_packet(pkt, context, result);
   return true;
@@ -313,6 +333,41 @@ void VuArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisCo
   size_t totalSize = 0;
   const size_t maxSize = context.GetMaxFunctionSize();
 
+  const uint64_t unitMemMask = resolve_vu_mem_mask(data, funcPlatform, function->GetStart());
+
+  auto split_existing_block = [&](Ref<BasicBlock> targetBlk, const ArchAndAddr& splitLoc) -> Ref<BasicBlock> {
+    Ref<BasicBlock> splitBlk = context.CreateBasicBlock(splitLoc.arch, splitLoc.address);
+    if (instrData) {
+      auto tail = instrData->Get(targetBlk, splitLoc.address);
+      if (!tail.empty()) {
+        std::vector<uint8_t> copy(tail.begin(), tail.end());
+        instrData->Append(splitBlk, copy);
+      }
+    }
+    splitBlk->SetEnd(targetBlk->GetEnd());
+    splitBlk->SetCanExit(targetBlk->CanExit());
+    splitBlk->SetUndeterminedOutgoingEdges(targetBlk->HasUndeterminedOutgoingEdges());
+    splitBlk->SetHasInvalidInstructions(targetBlk->HasInvalidInstructions());
+    targetBlk->SetCanExit(true);
+    targetBlk->SetUndeterminedOutgoingEdges(false);
+    targetBlk->SetHasInvalidInstructions(false);
+    targetBlk->SetEnd(splitLoc.address);
+
+    for (uint64_t j = splitLoc.address; j < splitBlk->GetEnd(); j += 8) {
+      auto k = instrBlocks.find(ArchAndAddr(splitLoc.arch, j));
+      if (k != instrBlocks.end() && k->second == targetBlk) k->second = splitBlk;
+    }
+    for (auto& e : targetBlk->GetPendingOutgoingEdges()) {
+      splitBlk->AddPendingOutgoingEdge(e.type, e.target, e.arch, e.fallThrough);
+    }
+    targetBlk->ClearPendingOutgoingEdges();
+    targetBlk->AddPendingOutgoingEdge(UnconditionalBranch, splitLoc.address, nullptr, true);
+
+    context.AddFunctionBasicBlock(splitBlk);
+    allBlocks.push_back(splitBlk);
+    return splitBlk;
+  };
+
   while (!blocksToProcess.empty()) {
     if (data->AnalysisIsAborted()) return;
 
@@ -323,26 +378,7 @@ void VuArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisCo
     if (auto existing = instrBlocks.find(loc); existing != instrBlocks.end()) {
       Ref<BasicBlock> targetBlk = existing->second;
       if (targetBlk->GetStart() != loc.address) {
-        Ref<BasicBlock> splitBlk = context.CreateBasicBlock(loc.arch, loc.address);
-        splitBlk->SetEnd(targetBlk->GetEnd());
-        splitBlk->SetCanExit(targetBlk->CanExit());
-        splitBlk->SetUndeterminedOutgoingEdges(targetBlk->HasUndeterminedOutgoingEdges());
-        splitBlk->SetHasInvalidInstructions(targetBlk->HasInvalidInstructions());
-        targetBlk->SetCanExit(true);
-        targetBlk->SetEnd(loc.address);
-
-        for (uint64_t j = loc.address; j < splitBlk->GetEnd(); j += 8) {
-          auto k = instrBlocks.find(ArchAndAddr(loc.arch, j));
-          if (k != instrBlocks.end() && k->second == targetBlk) k->second = splitBlk;
-        }
-        for (auto& e : targetBlk->GetPendingOutgoingEdges()) {
-          splitBlk->AddPendingOutgoingEdge(e.type, e.target, e.arch, e.fallThrough);
-        }
-        targetBlk->ClearPendingOutgoingEdges();
-        targetBlk->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, nullptr, true);
-
-        context.AddFunctionBasicBlock(splitBlk);
-        allBlocks.push_back(splitBlk);
+        split_existing_block(targetBlk, loc);
       }
       continue;
     }
@@ -354,34 +390,15 @@ void VuArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisCo
     while (true) {
       if (data->AnalysisIsAborted()) return;
 
-      if (loc.address != block->GetStart()) {
+      if (!delaySlotCount && loc.address != block->GetStart()) {
         if (auto existing = instrBlocks.find(loc); existing != instrBlocks.end()) {
           Ref<BasicBlock> targetBlk = existing->second;
           if (targetBlk->GetStart() == loc.address) {
             block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, nullptr, true);
             break;
           }
-          Ref<BasicBlock> splitBlk = context.CreateBasicBlock(loc.arch, loc.address);
-          splitBlk->SetEnd(targetBlk->GetEnd());
-          splitBlk->SetCanExit(targetBlk->CanExit());
-          splitBlk->SetUndeterminedOutgoingEdges(targetBlk->HasUndeterminedOutgoingEdges());
-          splitBlk->SetHasInvalidInstructions(targetBlk->HasInvalidInstructions());
-          targetBlk->SetCanExit(true);
-          targetBlk->SetEnd(loc.address);
-
-          for (uint64_t j = loc.address; j < splitBlk->GetEnd(); j += 8) {
-            auto k = instrBlocks.find(ArchAndAddr(loc.arch, j));
-            if (k != instrBlocks.end() && k->second == targetBlk) k->second = splitBlk;
-          }
-          for (auto& e : targetBlk->GetPendingOutgoingEdges()) {
-            splitBlk->AddPendingOutgoingEdge(e.type, e.target, e.arch, e.fallThrough);
-          }
-          targetBlk->ClearPendingOutgoingEdges();
-          targetBlk->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, nullptr, true);
-
+          split_existing_block(targetBlk, loc);
           seenBlocks.insert(loc);
-          context.AddFunctionBasicBlock(splitBlk);
-          allBlocks.push_back(splitBlk);
           block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, nullptr, true);
           break;
         }
@@ -393,11 +410,38 @@ void VuArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisCo
         break;
       }
 
-      InstructionInfo info;
-      if (!loc.arch->GetInstructionInfo(opcode, loc.address, 8, info) || info.length != 8) {
+      VuPacket pkt;
+      if (!decode_vu_packet(read_u32_le(opcode), read_u32_le(opcode + 4), loc.address, pkt, unitMemMask)) {
         block->SetHasInvalidInstructions(true);
         break;
       }
+      InstructionInfo info;
+      info.length = 8;
+      switch (pkt.effective_branch) {
+        case VuBranchKind::Unconditional:
+          info.AddBranch(UnconditionalBranch, pkt.effective_target);
+          break;
+        case VuBranchKind::Call:
+          info.AddBranch(CallDestination, pkt.effective_target);
+          break;
+        case VuBranchKind::Return:
+          info.AddBranch(FunctionReturn);
+          break;
+        case VuBranchKind::IndirectJump:
+          info.AddBranch(IndirectBranch);
+          break;
+        case VuBranchKind::IndirectCall:
+          break;
+        case VuBranchKind::Conditional: {
+          const uint64_t ft = (loc.address & ~unitMemMask) | ((loc.address + 16) & unitMemMask);
+          info.AddBranch(TrueBranch, pkt.effective_target);
+          info.AddBranch(FalseBranch, ft);
+          break;
+        }
+        case VuBranchKind::None:
+          break;
+      }
+      info.delaySlots = pkt.has_delay_slot ? 1 : 0;
 
       bool endsBlock = false;
       if (!delaySlotCount) {
@@ -465,7 +509,7 @@ void VuArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisCo
     }
   }
 
-  auto fnCtx = build_vu_fn_context(data, allBlocks, instrData);
+  auto fnCtx = build_vu_fn_context(data, funcPlatform, allBlocks, instrData);
   if (auto* raw = fnCtx.release(); !SetFunctionArchContext(context, raw)) {
     delete raw;
   }
@@ -474,6 +518,7 @@ void VuArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisCo
 
 bool VuArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifterContext& context) {
   Ref<BinaryView> data = context.GetView();
+  Ref<Platform> platform = context.GetPlatform();
   auto blocks = context.GetBasicBlocks();
   Ref<LifterInstructionData> lifterData = context.GetLifterInstructionData();
   FastBasicBlockMap<DataBuffer> fallbackBufs(blocks);
@@ -482,7 +527,7 @@ bool VuArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifterCo
   std::unique_ptr<VuFnCtx> rebuiltCtx;
   const VuFnCtx* fnCtx = GetFunctionArchContext(context);
   if (!fnCtx) {
-    rebuiltCtx = build_vu_fn_context(data, blocks, lifterData);
+    rebuiltCtx = build_vu_fn_context(data, platform, blocks, lifterData);
     fnCtx = rebuiltCtx.get();
   }
 
@@ -493,6 +538,7 @@ bool VuArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifterCo
       function->MarkLabel(*lbl);
     }
 
+    const size_t beginCount = function->GetInstructionCount();
     const uint64_t blkStart = blk->GetStart();
     const uint64_t blkEnd = blk->GetEnd();
     const uint8_t* blkBytes = nullptr;
@@ -522,7 +568,8 @@ bool VuArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifterCo
       }
 
       VuPacket pkt;
-      if (!decode_vu_packet(read_u32_le(blkBytes + off), read_u32_le(blkBytes + off + 4), addr, pkt)) {
+      if (!decode_vu_packet(read_u32_le(blkBytes + off), read_u32_le(blkBytes + off + 4), addr, pkt,
+                            fnCtx ? fnCtx->mem_mask : 0)) {
         function->AddInstruction(function->AddExpr(LLIL_UNDEF, 0, 0));
         break;
       }
@@ -534,7 +581,7 @@ bool VuArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifterCo
         const uint64_t delayAddr = addr + 8;
         if (delayAddr + 8 <= blkEnd && off + 16 <= blkBytesLen) {
           if (decode_vu_packet(read_u32_le(blkBytes + off + 8), read_u32_le(blkBytes + off + 12), delayAddr,
-                               delayPkt)) {
+                               delayPkt, fnCtx ? fnCtx->mem_mask : 0)) {
             delayPtr = &delayPkt;
           }
           groupLen = 16;
@@ -549,15 +596,17 @@ bool VuArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifterCo
 
     // Handle fallthrough between blocks when last instruction did not terminate flow.
     const size_t cnt = function->GetInstructionCount();
-    const auto lastOp = (cnt > 0) ? function->GetInstruction(cnt - 1).operation : LLIL_NOP;
-    if (cnt == 0) {
+    if (cnt == beginCount) {
       function->AddInstruction(function->AddExpr(LLIL_UNDEF, 0, 0));
-    } else if (lastOp != LLIL_GOTO && lastOp != LLIL_JUMP && lastOp != LLIL_JUMP_TO && lastOp != LLIL_RET &&
-               lastOp != LLIL_IF && lastOp != LLIL_NORET) {
-      if (BNLowLevelILLabel* lbl = function->GetLabelForAddress(blk->GetArchitecture(), blkEnd)) {
-        function->AddInstruction(function->Goto(*lbl));
-      } else {
-        function->AddInstruction(function->Jump(function->ConstPointer(4, blkEnd)));
+    } else {
+      const auto lastOp = function->GetInstruction(cnt - 1).operation;
+      if (lastOp != LLIL_GOTO && lastOp != LLIL_JUMP && lastOp != LLIL_JUMP_TO && lastOp != LLIL_RET &&
+          lastOp != LLIL_IF && lastOp != LLIL_NORET && lastOp != LLIL_UNDEF) {
+        if (BNLowLevelILLabel* lbl = function->GetLabelForAddress(blk->GetArchitecture(), blkEnd)) {
+          function->AddInstruction(function->Goto(*lbl));
+        } else {
+          function->AddInstruction(function->Jump(function->ConstPointer(4, blkEnd)));
+        }
       }
     }
   }
