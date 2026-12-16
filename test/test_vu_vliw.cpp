@@ -1,0 +1,337 @@
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "binaryninjaapi.h"
+#include "lowlevelilinstruction.h"
+#include "test_harness.hpp"
+#include "test_helpers.hpp"
+#include "vu/vu_types.hpp"
+
+using namespace BinaryNinja;
+using namespace ps2psp::vu;
+
+namespace {
+
+constexpr uint32_t VU_UPPER_NOP = 0x000002FFu;
+constexpr uint32_t VU_LOWER_NOP = 0x8000033Cu;
+
+uint32_t f32_bits(float v) {
+  uint32_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  return u;
+}
+
+std::vector<uint8_t> pack_vu_packets(const std::vector<std::pair<uint32_t, uint32_t>>& pkts) {
+  // Each pair is {lower, upper}.
+  std::vector<uint8_t> out;
+  out.reserve(pkts.size() * 8);
+  for (auto [lo, hi] : pkts) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((lo >> (i * 8)) & 0xFFu));
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((hi >> (i * 8)) & 0xFFu));
+  }
+  return out;
+}
+
+Ref<BinaryView> make_vu_view(Architecture* vu, uint64_t base,
+                             const std::vector<std::pair<uint32_t, uint32_t>>& pkts) {
+  std::vector<uint32_t> words;
+  words.reserve(pkts.size() * 2);
+  for (auto [lo, hi] : pkts) {
+    words.push_back(lo);
+    words.push_back(hi);
+  }
+  return ps2psp::test::make_arch_code_view(vu, base, words);
+}
+
+// Helper encoders for VU upper/lower words
+constexpr uint32_t vu_upper(uint32_t flags_hi, uint32_t dest, uint32_t ft, uint32_t fs, uint32_t fd, uint32_t fn) {
+  return (flags_hi << 27) | ((dest & 0xFu) << 21) | ((ft & 0x1Fu) << 16) | ((fs & 0x1Fu) << 11) |
+         ((fd & 0x1Fu) << 6) | (fn & 0x3Fu);
+}
+
+constexpr uint32_t vu_lower_40(uint32_t dest, uint32_t it, uint32_t is, uint32_t id, uint32_t sub) {
+  return (0x40u << 25) | ((dest & 0xFu) << 21) | ((it & 0x1Fu) << 16) | ((is & 0x1Fu) << 11) |
+         ((id & 0x1Fu) << 6) | (sub & 0x3Fu);
+}
+
+constexpr uint32_t vu_lower_op(uint32_t op, uint32_t dest, uint32_t it, uint32_t is, uint32_t imm11) {
+  return ((op & 0x7Fu) << 25) | ((dest & 0xFu) << 21) | ((it & 0x1Fu) << 16) | ((is & 0x1Fu) << 11) |
+         (imm11 & 0x7FFu);
+}
+
+}  // namespace
+
+TEST_CASE("ps2-vu architecture registers and decodes basic VLIW packets") {
+  auto vu = Architecture::GetByName("ps2-vu");
+  REQUIRE(vu != nullptr);
+  CHECK(vu->GetRegisterName(vf_reg(1, 0)) == "vf01.x");
+  CHECK(vu->GetRegisterName(acc_reg(3)) == "acc.w");
+  CHECK(vu->GetRegisterName(vi_reg(15)) == "vi15");
+  CHECK(vu->GetRegisterName(VU_REG_DATA_BASE) == "vu_data_base");
+
+  // addi.xyzw vf01, vf02, I  |  loi 2.5
+  const uint32_t hi = vu_upper(0x10 /* I-bit */, 0xF, 0, 2, 1, 0x22 /* ADDi */);
+  const uint32_t lo = f32_bits(2.5f);
+  auto bytes = pack_vu_packets({{lo, hi}});
+  size_t len = bytes.size();
+  std::vector<InstructionTextToken> toks;
+  REQUIRE(vu->GetInstructionText(bytes.data(), 0, len, toks));
+  CHECK(len == 8);
+  std::string text;
+  for (const auto& t : toks) text += t.text;
+  CHECK(text.find("addi.xyzw vf01, vf02, I") != std::string::npos);
+  CHECK(text.find("loi 2.5") != std::string::npos);
+}
+
+TEST_CASE("ps2-vu ADDi[I] | LOI reads OLD I before committing new I") {
+  auto vu = Architecture::GetByName("ps2-vu");
+  REQUIRE(vu != nullptr);
+  // Packet 0: addi.x vf01, vf02, I [I] | loi 3.0f
+  // Packet 1: nop [E] | nop
+  // Packet 2: nop | nop  (E delay slot)
+  const uint32_t p0_hi = vu_upper(0x10 /* I */, 0x8 /* .x */, 0, 2, 1, 0x22 /* ADDi */);
+  const uint32_t p0_lo = f32_bits(3.0f);
+  const uint32_t p1_hi = (1u << 30) | VU_UPPER_NOP;
+  auto bv = make_vu_view(vu, 0x0, {{p0_lo, p0_hi}, {VU_LOWER_NOP, p1_hi}, {VU_LOWER_NOP, VU_UPPER_NOP}});
+
+  auto funcs = bv->GetAnalysisFunctionList();
+  REQUIRE(funcs.size() == 1);
+  auto lifted = funcs[0]->GetLiftedIL();
+  REQUIRE(lifted != nullptr);
+
+  // Verify the temp evaluation reading VU_REG_I occurs BEFORE SetRegister(VU_REG_I, 3.0f),
+  // AND vf01.x is written from the temp computed with old I.
+  int read_i_idx = -1;
+  int write_vf1_idx = -1;
+  int write_i_idx = -1;
+  int ret_idx = -1;
+  for (size_t i = 0; i < lifted->GetInstructionCount(); ++i) {
+    auto ins = lifted->GetInstruction(i);
+    if (ins.operation == LLIL_SET_REG) {
+      const uint32_t dst = ins.GetDestRegister<LLIL_SET_REG>();
+      if (LLIL_REG_IS_TEMP(dst) && read_i_idx < 0) {
+        ins.VisitExprs([&](const LowLevelILInstruction& e) {
+          if (e.operation == LLIL_REG && e.GetSourceRegister<LLIL_REG>() == VU_REG_I) {
+            read_i_idx = static_cast<int>(i);
+          }
+          return true;
+        });
+      } else if (dst == vf_reg(1, 0)) {
+        write_vf1_idx = static_cast<int>(i);
+      } else if (dst == VU_REG_I) {
+        write_i_idx = static_cast<int>(i);
+      }
+    } else if (ins.operation == LLIL_RET) {
+      ret_idx = static_cast<int>(i);
+    }
+  }
+  CHECK_MSG(read_i_idx >= 0, "expected ADDi to read old I into temp");
+  CHECK_MSG(write_vf1_idx > read_i_idx, "expected vf01.x write after reading old I");
+  CHECK_MSG(write_i_idx > read_i_idx, "expected LOI write to I after reading old I");
+  CHECK_MSG(ret_idx > write_i_idx, "expected E-bit delay return");
+}
+
+TEST_CASE("ps2-vu WAW priority: Upper > Lower in full register units, Lower VI post-inc still runs") {
+  auto vu = Architecture::GetByName("ps2-vu");
+  REQUIRE(vu != nullptr);
+  // Packet 0: add.x vf01, vf02, vf03 | lqi.xyzw vf01, (vi02++)
+  // Upper writes vf01.x, Lower tries to write vf01.xyzw AND increments vi02.
+  // Hardware WAW rule: Lower's ENTIRE vf01 write (even y,z,w!) is discarded, while vi02++ STILL commits!
+  const uint32_t p0_hi = vu_upper(0, 0x8 /* .x */, 3, 2, 1, 0x28 /* ADD */);
+  // LQI: op=0x40, code=0x34 -> id=0x0D (13), sub=0x3C (0x0D<<2 | 0 = 0x34)
+  const uint32_t p0_lo = vu_lower_40(0xF /* .xyzw */, 1 /* vf01 */, 2 /* vi02 */, 0x0D, 0x3C);
+  const uint32_t p1_hi = (1u << 30) | VU_UPPER_NOP;
+  auto bv = make_vu_view(vu, 0x0, {{p0_lo, p0_hi}, {VU_LOWER_NOP, p1_hi}, {VU_LOWER_NOP, VU_UPPER_NOP}});
+
+  auto funcs = bv->GetAnalysisFunctionList();
+  REQUIRE(funcs.size() == 1);
+  auto lifted = funcs[0]->GetLiftedIL();
+  REQUIRE(lifted != nullptr);
+
+  bool wrote_vf1_x = false;
+  bool wrote_vf1_yzw = false;
+  bool wrote_vi2 = false;
+  for (size_t i = 0; i < lifted->GetInstructionCount(); ++i) {
+    auto ins = lifted->GetInstruction(i);
+    if (ins.operation == LLIL_SET_REG) {
+      const uint32_t dst = ins.GetDestRegister<LLIL_SET_REG>();
+      if (dst == vf_reg(1, 0)) wrote_vf1_x = true;
+      if (dst == vf_reg(1, 1) || dst == vf_reg(1, 2) || dst == vf_reg(1, 3)) wrote_vf1_yzw = true;
+      if (dst == vi_reg(2)) wrote_vi2 = true;
+    }
+  }
+  CHECK(wrote_vf1_x);
+  CHECK_MSG(!wrote_vf1_yzw, "WAW full-register rule must discard Lower's vf01.yzw writes too");
+  CHECK_MSG(wrote_vi2, "LQI post-increment of vi02 must still execute despite WAW");
+}
+
+TEST_CASE("ps2-vu E-bit executes 1 delay-slot packet before halt and stops CFG") {
+  auto vu = Architecture::GetByName("ps2-vu");
+  REQUIRE(vu != nullptr);
+  // Packet 0 (0x00): nop [E] | nop
+  // Packet 1 (0x08): nop     | xgkick vi05   (delay slot — MUST execute before return!)
+  // Packet 2 (0x10): add.x vf09, vf01, vf02 | nop (unreachable past E-bit halt!)
+  const uint32_t p0_hi = (1u << 30) | VU_UPPER_NOP;
+  // XGKICK: op=0x40, code=0x6C -> id=0x1B, sub=0x3C
+  const uint32_t p1_lo = vu_lower_40(0, 0, 5 /* vi05 */, 0x1B, 0x3C);
+  const uint32_t p2_hi = vu_upper(0, 0x8, 2, 1, 9, 0x28);
+  auto bv = make_vu_view(vu, 0x0, {{VU_LOWER_NOP, p0_hi}, {p1_lo, VU_UPPER_NOP}, {VU_LOWER_NOP, p2_hi}});
+
+  auto funcs = bv->GetAnalysisFunctionList();
+  REQUIRE(funcs.size() == 1);
+  auto blocks = funcs[0]->GetBasicBlocks();
+  REQUIRE(blocks.size() == 1);
+  CHECK(blocks[0]->GetStart() == 0x0);
+  CHECK(blocks[0]->GetEnd() == 0x10);  // Stops right after delay slot at 0x08!
+
+  auto llil = funcs[0]->GetLowLevelIL();
+  REQUIRE(llil != nullptr);
+  int xgkick_idx = -1;
+  int ret_idx = -1;
+  for (size_t i = 0; i < llil->GetInstructionCount(); ++i) {
+    auto ins = llil->GetInstruction(i);
+    if (ins.operation == LLIL_INTRINSIC && ins.GetIntrinsic<LLIL_INTRINSIC>() == VU_INTRIN_XGKICK) {
+      xgkick_idx = static_cast<int>(i);
+    }
+    if (ins.operation == LLIL_RET) ret_idx = static_cast<int>(i);
+  }
+  CHECK_MSG(xgkick_idx >= 0, "delay-slot xgkick must be lifted (llil count=" << llil->GetInstructionCount() << ")");
+  CHECK_MSG(ret_idx > xgkick_idx, "return must follow delay-slot xgkick (ret_idx=" << ret_idx << ", xgkick_idx=" << xgkick_idx << ")");
+}
+
+TEST_CASE("ps2-vu VI_BACKUP 1-cycle stale-read branch hazard annotates and lifts pre-write value") {
+  auto vu = Architecture::GetByName("ps2-vu");
+  REQUIRE(vu != nullptr);
+  // 0x00: nop | iaddi vi01, vi01, -1   (triggers VI_BACKUP on vi01!)
+  // 0x08: nop | ibgtz vi01, 0x00       (reads STALE pre-decrement vi01!)
+  // 0x10: nop | nop                    (branch delay slot)
+  // 0x18: nop [E] | nop
+  // 0x20: nop | nop
+  const uint32_t iaddi_vi1_m1 = vu_lower_40(0, 1 /* it=vi01 */, 1 /* is=vi01 */, 0x1F /* -1 */, 0x32 /* IADDI */);
+  // ibgtz: op=0x2D, is=1, target=0x00 from addr=0x08 -> simm11 = (0 - 16)/8 = -2 = 0x7FE
+  const uint32_t ibgtz_loop = vu_lower_op(0x2D, 0, 0, 1 /* is=vi01 */, 0x7FEu);
+  const uint32_t e_nop = (1u << 30) | VU_UPPER_NOP;
+  auto bv = make_vu_view(vu, 0x0,
+                         {{iaddi_vi1_m1, VU_UPPER_NOP},
+                          {ibgtz_loop, VU_UPPER_NOP},
+                          {VU_LOWER_NOP, VU_UPPER_NOP},
+                          {VU_LOWER_NOP, e_nop},
+                          {VU_LOWER_NOP, VU_UPPER_NOP}});
+
+  auto funcs = bv->GetAnalysisFunctionList();
+  REQUIRE(funcs.size() == 1);
+
+  // Verify contextual disassembly annotates `; [stale vi01]` at 0x08.
+  Ref<DisassemblySettings> settings = new DisassemblySettings();
+  auto lines = funcs[0]->GetBasicBlocks()[0]->GetDisassemblyText(settings);
+  bool found_stale_note = false;
+  for (const auto& line : lines) {
+    if (line.addr == 0x08) {
+      std::string s;
+      for (const auto& t : line.tokens) s += t.text;
+      if (s.find("[stale vi01]") != std::string::npos) found_stale_note = true;
+    }
+  }
+  CHECK_MSG(found_stale_note, "expected contextual disassembly to annotate [stale vi01] at 0x08");
+
+  // Verify lifted IL saves vi01 into temp(22) BEFORE iaddi writes vi01, and branch condition reads temp(22)!
+  auto lifted = funcs[0]->GetLiftedIL();
+  REQUIRE(lifted != nullptr);
+  int save_idx = -1;
+  int dec_idx = -1;
+  int use_idx = -1;
+  for (size_t i = 0; i < lifted->GetInstructionCount(); ++i) {
+    auto ins = lifted->GetInstruction(i);
+    if (ins.operation == LLIL_SET_REG) {
+      const uint32_t dst = ins.GetDestRegister<LLIL_SET_REG>();
+      if (dst == LLIL_TEMP(22)) save_idx = static_cast<int>(i);
+      else if (dst == vi_reg(1)) dec_idx = static_cast<int>(i);
+      else if (dst == LLIL_TEMP(20)) {
+        ins.VisitExprs([&](const LowLevelILInstruction& e) {
+          if (e.operation == LLIL_REG && e.GetSourceRegister<LLIL_REG>() == LLIL_TEMP(22)) {
+            use_idx = static_cast<int>(i);
+          }
+          return true;
+        });
+      }
+    }
+  }
+  CHECK(save_idx >= 0);
+  CHECK(dec_idx > save_idx);
+  CHECK_MSG(use_idx > dec_idx, "expected ibgtz condition to compare saved pre-write temp(22)");
+}
+
+TEST_CASE("ps2-vu MAC/Status/CLIP flags, vf00 flag update, ISW 32-bit zeroing, and EFU") {
+  auto vu = Architecture::GetByName("ps2-vu");
+  REQUIRE(vu != nullptr);
+  // 0x00: sub.xyzw vf00, vf01, vf02 | fmand vi03, vi04  (vf00 dest STILL updates MAC!)
+  // 0x08: clipw.xyz vf01, vf02.w    | fcor vi01, 0x3ffff
+  // 0x10: nop                       | fsset 0xfff       (sticky [11:6] only!)
+  // 0x18: nop                       | isw.x vi05, 0(vi06)
+  // 0x20: nop                       | eleng P, vf07
+  // 0x28: nop [E]                   | mfp.x vf08, P
+  // 0x30: nop                       | nop
+  const uint32_t sub_vf0 = vu_upper(0, 0xF, 2, 1, 0 /* vf00 */, 0x2C /* SUB */);
+  const uint32_t fmand = vu_lower_op(0x1A, 0, 3 /* it=vi03 */, 4 /* is=vi04 */, 0);
+  // CLIPw: fn=0x3F (code=0x1F -> fd=7, fn=0x3F)
+  const uint32_t clipw = vu_upper(0, 0xE, 2, 1, 7, 0x3F);
+  const uint32_t fcor = (0x13u << 25) | 0x3FFFFu;
+  const uint32_t fsset = (0x15u << 25) | (1u << 21) | 0x7FFu;  // 0xFFF
+  const uint32_t isw = vu_lower_op(0x05, 0x8 /* .x */, 5 /* it=vi05 */, 6 /* is=vi06 */, 0);
+  // ELENG: code=0x72 -> id=0x1C, sub=0x3E
+  const uint32_t eleng = vu_lower_40(0, 0, 7 /* vf07 */, 0x1C, 0x3E);
+  // MFP: code=0x64 -> id=0x19, sub=0x3C
+  const uint32_t mfp = vu_lower_40(0x8 /* .x */, 8 /* vf08 */, 0, 0x19, 0x3C);
+  const uint32_t e_nop = (1u << 30) | VU_UPPER_NOP;
+
+  auto bv = make_vu_view(vu, 0x0,
+                         {{fmand, sub_vf0},
+                          {fcor, clipw},
+                          {fsset, VU_UPPER_NOP},
+                          {isw, VU_UPPER_NOP},
+                          {eleng, VU_UPPER_NOP},
+                          {mfp, e_nop},
+                          {VU_LOWER_NOP, VU_UPPER_NOP}});
+
+  auto funcs = bv->GetAnalysisFunctionList();
+  REQUIRE(funcs.size() == 1);
+  auto lifted = funcs[0]->GetLiftedIL();
+  REQUIRE(lifted != nullptr);
+
+  bool has_mac_update = false;
+  bool wrote_vf0 = false;
+  bool has_clipw = false;
+  bool fcor_wrote_vi1 = false;
+  bool isw_4byte_store = false;
+  bool has_fsqrt_for_eleng = false;
+  bool wrote_vf8_x = false;
+
+  for (size_t i = 0; i < lifted->GetInstructionCount(); ++i) {
+    auto ins = lifted->GetInstruction(i);
+    if (ins.operation == LLIL_INTRINSIC) {
+      if (ins.GetIntrinsic<LLIL_INTRINSIC>() == VU_INTRIN_UPDATE_MAC) has_mac_update = true;
+      if (ins.GetIntrinsic<LLIL_INTRINSIC>() == VU_INTRIN_CLIPW) has_clipw = true;
+    } else if (ins.operation == LLIL_SET_REG) {
+      const uint32_t dst = ins.GetDestRegister<LLIL_SET_REG>();
+      if (dst >= vf_reg(0, 0) && dst <= vf_reg(0, 3)) wrote_vf0 = true;
+      if (dst == vi_reg(1)) fcor_wrote_vi1 = true;
+      if (dst == vf_reg(8, 0)) wrote_vf8_x = true;
+      ins.VisitExprs([&](const LowLevelILInstruction& e) {
+        if (e.operation == LLIL_FSQRT) has_fsqrt_for_eleng = true;
+        return true;
+      });
+    } else if (ins.operation == LLIL_STORE && ins.size == 4) {
+      isw_4byte_store = true;
+    }
+  }
+
+  CHECK_MSG(has_mac_update, "sub vf00 must STILL emit MAC flag update when function uses MAC");
+  CHECK_MSG(!wrote_vf0, "vf00 must remain hardwired read-only");
+  CHECK(has_clipw);
+  CHECK_MSG(fcor_wrote_vi1, "fcor must write hardcoded vi01");
+  CHECK_MSG(isw_4byte_store, "isw must perform 4-byte zero-extended store");
+  CHECK(has_fsqrt_for_eleng);
+  CHECK(wrote_vf8_x);
+}

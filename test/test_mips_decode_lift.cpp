@@ -259,3 +259,106 @@ TEST_CASE("R5900 COP1 uses dedicated facc and lifts msub.s as FloatSub (not Floa
   CHECK(saw_fsub);
   CHECK(!touched_vacc);
 }
+
+TEST_CASE("R5900 MMI decodes and lifts 128-bit logic, HI1/LO1, and packed SIMD with zero Unimplemented") {
+  auto ee = Architecture::GetByName("ps2-r5900");
+  REQUIRE(ee);
+  auto mmi = [](uint32_t rs, uint32_t rt, uint32_t rd, uint32_t sa, uint32_t fn) {
+    return (0x1Cu << 26) | (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | fn;
+  };
+  // por $v0, $a0, $a1 (MMI3 sa=0x12, fn=0x29)
+  // pcpyld $v1, $a0, $a1 (MMI2 sa=0x0E, fn=0x09)
+  // paddw $t0, $a0, $a1 (MMI0 sa=0x00, fn=0x08)
+  // mult1 $t1, $a0, $a1 (direct fn=0x18)
+  // pmflo $t2 (MMI2 sa=0x09, fn=0x09)
+  // jr $ra; nop
+  const uint32_t por_w = mmi(REG_A0, REG_A1, REG_V0, 0x12, 0x29);
+  const uint32_t pcpyld_w = mmi(REG_A0, REG_A1, REG_V1, 0x0E, 0x09);
+  const uint32_t paddw_w = mmi(REG_A0, REG_A1, REG_T0, 0x00, 0x08);
+  const uint32_t mult1_w = mmi(REG_A0, REG_A1, REG_T1, 0x00, 0x18);
+  const uint32_t pmflo_w = mmi(0, 0, REG_T2, 0x09, 0x09);
+
+  CHECK(disasm_one(ee, por_w).find("por") == 0);
+  CHECK(disasm_one(ee, pcpyld_w).find("pcpyld") == 0);
+  CHECK(disasm_one(ee, paddw_w).find("paddw") == 0);
+  CHECK(disasm_one(ee, mult1_w).find("mult1") == 0);
+  CHECK(disasm_one(ee, pmflo_w).find("pmflo") == 0);
+
+  auto bv = make_arch_code_view(ee, 0x100000,
+                                {por_w, pcpyld_w, paddw_w, mult1_w, pmflo_w, r_op(REG_RA, 0, 0, 0, 0x08), 0u});
+  auto funcs = bv->GetAnalysisFunctionList();
+  REQUIRE(funcs.size() == 1);
+  auto lifted = funcs[0]->GetLiftedIL();
+  REQUIRE(lifted != nullptr);
+
+  bool saw_unimpl = false;
+  bool wrote_v0_hi = false;
+  bool wrote_lo1 = false;
+  bool saw_paddw = false;
+  for (size_t i = 0; i < lifted->GetInstructionCount(); ++i) {
+    auto ins = lifted->GetInstruction(i);
+    if (ins.operation == LLIL_UNIMPL) saw_unimpl = true;
+    if (ins.operation == LLIL_SET_REG) {
+      if (ins.GetDestRegister<LLIL_SET_REG>() == gpr_hi(REG_V0)) wrote_v0_hi = true;
+      if (ins.GetDestRegister<LLIL_SET_REG>() == REG_LO1) wrote_lo1 = true;
+    }
+    if (ins.operation == LLIL_INTRINSIC && ins.GetIntrinsic<LLIL_INTRINSIC>() == INTRIN_MMI_PADDW) saw_paddw = true;
+  }
+  CHECK(!saw_unimpl);
+  CHECK_MSG(wrote_v0_hi, "por must update upper 64-bit half $v0_hi natively");
+  CHECK_MSG(wrote_lo1, "mult1 must write dedicated $lo1");
+  CHECK(saw_paddw);
+}
+
+TEST_CASE("R5900 VU0 COP2 Macro decodes and lifts lqc2/sqc2, qmfc2, vf0 const, vadd, vopmula/vopmsub, vclipw") {
+  auto ee = Architecture::GetByName("ps2-r5900");
+  REQUIRE(ee);
+  // lqc2 $vf1, 0x10($a0) (op=0x36, rs=a0, rt=1, imm=0x10)
+  // vadd.xyzw $vf2, $vf1, $vf0 (op=0x12, bit25=1, dest=0xF, ft=0, fs=1, fd=2, fn=0x28)
+  // vopmula.xyz $acc, $vf1, $vf2 (op=0x12, bit25=1, dest=0xE, ft=2, fs=1, fd=0xB, fn=0x3E -> code=0x2E)
+  // vopmsub.xyz $vf3, $vf1, $vf2 (op=0x12, bit25=1, dest=0xE, ft=2, fs=1, fd=3, fn=0x2E)
+  // vclipw.xyz $vf3, $vf2.w (op=0x12, bit25=1, dest=0xE, ft=2, fs=3, fd=7, fn=0x3F -> code=0x1F)
+  // sqc2 $vf3, 0x20($a0) (op=0x3E, rs=a0, rt=3, imm=0x20)
+  // jr $ra; nop
+  const uint32_t lqc2 = i_op(0x36, REG_A0, 1, 0x10);
+  const uint32_t vadd = (0x12u << 26) | (1u << 25) | (0xFu << 21) | (0u << 16) | (1u << 11) | (2u << 6) | 0x28u;
+  const uint32_t vopmula = (0x12u << 26) | (1u << 25) | (0xEu << 21) | (2u << 16) | (1u << 11) | (0xBu << 6) | 0x3Eu;
+  const uint32_t vopmsub = (0x12u << 26) | (1u << 25) | (0xEu << 21) | (2u << 16) | (1u << 11) | (3u << 6) | 0x2Eu;
+  const uint32_t vclipw = (0x12u << 26) | (1u << 25) | (0xEu << 21) | (2u << 16) | (3u << 11) | (7u << 6) | 0x3Fu;
+  const uint32_t sqc2 = i_op(0x3E, REG_A0, 3, 0x20);
+
+  CHECK(disasm_one(ee, lqc2).find("lqc2") == 0);
+  CHECK(disasm_one(ee, vadd).find("vadd.xyzw") == 0);
+  CHECK(disasm_one(ee, vopmula).find("vopmula") == 0);
+  CHECK(disasm_one(ee, vopmsub).find("vopmsub") == 0);
+  CHECK(disasm_one(ee, vclipw).find("vclipw") == 0);
+  CHECK(disasm_one(ee, sqc2).find("sqc2") == 0);
+
+  auto bv = make_arch_code_view(ee, 0x100000,
+                                {lqc2, vadd, vopmula, vopmsub, vclipw, sqc2, r_op(REG_RA, 0, 0, 0, 0x08), 0u});
+  auto funcs = bv->GetAnalysisFunctionList();
+  REQUIRE(funcs.size() == 1);
+  auto lifted = funcs[0]->GetLiftedIL();
+  REQUIRE(lifted != nullptr);
+
+  bool saw_unimpl = false;
+  bool wrote_vf2_w = false;
+  bool wrote_vacc_x = false;
+  bool saw_clipw = false;
+  int store_count = 0;
+  for (size_t i = 0; i < lifted->GetInstructionCount(); ++i) {
+    auto ins = lifted->GetInstruction(i);
+    if (ins.operation == LLIL_UNIMPL) saw_unimpl = true;
+    if (ins.operation == LLIL_SET_REG) {
+      if (ins.GetDestRegister<LLIL_SET_REG>() == vf_lane(2, 3)) wrote_vf2_w = true;
+      if (ins.GetDestRegister<LLIL_SET_REG>() == vacc_lane(0)) wrote_vacc_x = true;
+    }
+    if (ins.operation == LLIL_INTRINSIC && ins.GetIntrinsic<LLIL_INTRINSIC>() == INTRIN_VU0_CLIPW) saw_clipw = true;
+    if (ins.operation == LLIL_STORE) ++store_count;
+  }
+  CHECK(!saw_unimpl);
+  CHECK(wrote_vf2_w);
+  CHECK(wrote_vacc_x);
+  CHECK(saw_clipw);
+  CHECK(store_count == 4);
+}

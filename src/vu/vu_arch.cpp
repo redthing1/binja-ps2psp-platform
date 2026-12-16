@@ -1,0 +1,554 @@
+#include "vu/vu_arch.hpp"
+
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <queue>
+#include <set>
+
+#include "lowlevelilinstruction.h"
+
+using namespace BinaryNinja;
+
+namespace ps2psp::vu {
+
+namespace {
+
+uint32_t read_u32_le(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool is_mac_read(VuLowerOp op) {
+  return op == VuLowerOp::Fmeq || op == VuLowerOp::Fmand || op == VuLowerOp::Fmor;
+}
+
+bool is_status_op(VuLowerOp op) {
+  return op == VuLowerOp::Fseq || op == VuLowerOp::Fsand || op == VuLowerOp::Fsor || op == VuLowerOp::Fsset;
+}
+
+void scan_block_for_vu_context(uint64_t start, const uint8_t* bytes, size_t len, VuFnCtx& ctx) {
+  uint8_t prev_vi_backup = 0;
+  uint64_t prev_addr = 0;
+  for (size_t off = 0; off + 8 <= len; off += 8) {
+    const uint64_t addr = start + off;
+    VuPacket pkt;
+    if (!decode_vu_packet(read_u32_le(bytes + off), read_u32_le(bytes + off + 4), addr, pkt)) {
+      prev_vi_backup = 0;
+      continue;
+    }
+    if (is_mac_read(pkt.lower.op)) ctx.uses_mac_flags = true;
+    if (is_status_op(pkt.lower.op)) ctx.uses_status_flags = true;
+
+    // VI_BACKUP 1-cycle hazard: if previous packet wrote viK via a VI_BACKUP op and this packet is a
+    // conditional branch testing viK, hardware reads viK's pre-cycle-(T-1) value!
+    if (prev_vi_backup != 0 && addr == prev_addr + 8 && vu_lower_branch_reads_vi(pkt.lower, prev_vi_backup)) {
+      ctx.vi_backup_save[prev_addr] = prev_vi_backup;
+      ctx.vi_backup_use[addr] = prev_vi_backup;
+    }
+
+    prev_vi_backup = pkt.upper.i_bit ? 0 : vu_lower_vi_backup_reg(pkt.lower);
+    prev_addr = addr;
+  }
+}
+
+std::unique_ptr<VuFnCtx> build_vu_fn_context(BinaryView* view, const std::vector<Ref<BasicBlock>>& blocks,
+                                             const Ref<LifterInstructionData>& lifterData) {
+  auto ctx = std::make_unique<VuFnCtx>();
+  for (const auto& blk : blocks) {
+    const uint64_t start = blk->GetStart();
+    const uint64_t end = blk->GetEnd();
+    if (end <= start) continue;
+    const size_t len = static_cast<size_t>(end - start);
+    if (lifterData) {
+      auto sp = lifterData->Get(blk, start);
+      if (sp.size() >= len) {
+        scan_block_for_vu_context(start, sp.data(), len, *ctx);
+        continue;
+      }
+    }
+    if (view) {
+      DataBuffer buf = view->ReadBuffer(start, len);
+      if (buf.GetLength() >= len) {
+        scan_block_for_vu_context(start, static_cast<const uint8_t*>(buf.GetData()), len, *ctx);
+      }
+    }
+  }
+  return ctx;
+}
+
+}  // namespace
+
+VuArchitecture::VuArchitecture() : ArchitectureWithFunctionContext<VuFnCtx>("ps2-vu") {}
+
+std::vector<uint32_t> VuArchitecture::GetFullWidthRegisters() {
+  std::vector<uint32_t> regs;
+  regs.reserve(160);
+  for (uint32_t r = VU_REG_VF_BASE; r <= VU_REG_SP; ++r) regs.push_back(r);
+  return regs;
+}
+
+std::vector<uint32_t> VuArchitecture::GetAllRegisters() { return GetFullWidthRegisters(); }
+
+BNRegisterInfo VuArchitecture::GetRegisterInfo(uint32_t reg) {
+  if ((reg >= VU_REG_VI_BASE && reg <= VU_REG_VI_LAST) || reg == VU_REG_STATUS || reg == VU_REG_MAC ||
+      reg == VU_REG_TOP || reg == VU_REG_ITOP) {
+    return {reg, 0, 2, NoExtend};
+  }
+  return {reg, 0, 4, NoExtend};
+}
+
+std::string VuArchitecture::GetRegisterName(uint32_t reg) {
+  static constexpr char kL[4] = {'x', 'y', 'z', 'w'};
+  if (reg >= VU_REG_VF_BASE && reg <= VU_REG_VF_LAST) {
+    const uint32_t idx = reg - VU_REG_VF_BASE;
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "vf%02u.%c", idx / 4u, kL[idx & 3u]);
+    return buf;
+  }
+  if (reg >= VU_REG_ACC_BASE && reg <= VU_REG_ACC_LAST) {
+    return std::string("acc.") + kL[reg - VU_REG_ACC_BASE];
+  }
+  if (reg >= VU_REG_VI_BASE && reg <= VU_REG_VI_LAST) {
+    char buf[12];
+    std::snprintf(buf, sizeof(buf), "vi%02u", reg - VU_REG_VI_BASE);
+    return buf;
+  }
+  switch (reg) {
+    case VU_REG_I: return "I";
+    case VU_REG_Q: return "Q";
+    case VU_REG_P: return "P";
+    case VU_REG_R: return "R";
+    case VU_REG_STATUS: return "status";
+    case VU_REG_MAC: return "mac";
+    case VU_REG_CLIP: return "clip";
+    case VU_REG_TOP: return "top";
+    case VU_REG_ITOP: return "itop";
+    case VU_REG_DATA_BASE: return "vu_data_base";
+    case VU_REG_SP: return "vu_sp";
+    default: return "";
+  }
+}
+
+std::vector<uint32_t> VuArchitecture::GetAllIntrinsics() {
+  std::vector<uint32_t> out;
+  for (uint32_t i = VU_INTRIN_MIN; i <= VU_INTRIN_EEXP; ++i) out.push_back(i);
+  return out;
+}
+
+std::string VuArchitecture::GetIntrinsicName(uint32_t intrinsic) {
+  switch (intrinsic) {
+    case VU_INTRIN_MIN: return "__vu_min";
+    case VU_INTRIN_MAX: return "__vu_max";
+    case VU_INTRIN_FTOI: return "__vu_ftoi";
+    case VU_INTRIN_ITOF: return "__vu_itof";
+    case VU_INTRIN_CLIPW: return "__vu_clipw";
+    case VU_INTRIN_UPDATE_MAC: return "__vu_mac_flags";
+    case VU_INTRIN_UPDATE_STATUS: return "__vu_status_flags";
+    case VU_INTRIN_RNEXT: return "__vu_rnext";
+    case VU_INTRIN_RINIT: return "__vu_rinit";
+    case VU_INTRIN_RXOR: return "__vu_rxor";
+    case VU_INTRIN_XGKICK: return "__vu_xgkick";
+    case VU_INTRIN_WAITQ: return "__vu_waitq";
+    case VU_INTRIN_WAITP: return "__vu_waitp";
+    case VU_INTRIN_ESIN: return "__vu_esin";
+    case VU_INTRIN_EATAN: return "__vu_eatan";
+    case VU_INTRIN_EEXP: return "__vu_eexp";
+    default: return "";
+  }
+}
+
+BNIntrinsicClass VuArchitecture::GetIntrinsicClass(uint32_t intrinsic) {
+  if (intrinsic == VU_INTRIN_XGKICK || intrinsic == VU_INTRIN_WAITQ || intrinsic == VU_INTRIN_WAITP) {
+    return MemoryIntrinsicClass;
+  }
+  return GeneralIntrinsicClass;
+}
+
+std::vector<NameAndType> VuArchitecture::GetIntrinsicInputs(uint32_t intrinsic) {
+  auto f32 = Type::FloatType(4);
+  auto u32 = Type::IntegerType(4, false);
+  auto u16 = Type::IntegerType(2, false);
+  switch (intrinsic) {
+    case VU_INTRIN_MIN:
+    case VU_INTRIN_MAX:
+      return {{"a", f32}, {"b", f32}};
+    case VU_INTRIN_CLIPW:
+      return {{"clip", u32}, {"x", f32}, {"y", f32}, {"z", f32}, {"w", f32}};
+    case VU_INTRIN_UPDATE_MAC:
+      return {{"mask", u32}, {"x", f32}, {"y", f32}, {"z", f32}, {"w", f32}};
+    case VU_INTRIN_UPDATE_STATUS:
+      return {{"status", u16}, {"mac", u16}};
+    case VU_INTRIN_RNEXT:
+    case VU_INTRIN_RINIT:
+      return {{"r", f32}};
+    case VU_INTRIN_RXOR:
+      return {{"r", f32}, {"v", f32}};
+    case VU_INTRIN_XGKICK:
+      return {{"gif_addr", Type::PointerType(4, Type::VoidType())}};
+    case VU_INTRIN_ESIN:
+    case VU_INTRIN_EATAN:
+    case VU_INTRIN_EEXP:
+      return {{"x", f32}};
+    default:
+      return {};
+  }
+}
+
+std::vector<Confidence<Ref<Type>>> VuArchitecture::GetIntrinsicOutputs(uint32_t intrinsic) {
+  auto f32 = Type::FloatType(4);
+  auto u32 = Type::IntegerType(4, false);
+  auto u16 = Type::IntegerType(2, false);
+  switch (intrinsic) {
+    case VU_INTRIN_MIN:
+    case VU_INTRIN_MAX:
+    case VU_INTRIN_RNEXT:
+    case VU_INTRIN_RINIT:
+    case VU_INTRIN_RXOR:
+    case VU_INTRIN_ESIN:
+    case VU_INTRIN_EATAN:
+    case VU_INTRIN_EEXP:
+      return {f32};
+    case VU_INTRIN_CLIPW:
+      return {u32};
+    case VU_INTRIN_UPDATE_MAC:
+    case VU_INTRIN_UPDATE_STATUS:
+      return {u16};
+    default:
+      return {};
+  }
+}
+
+bool VuArchitecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, size_t maxLen, InstructionInfo& result) {
+  if (maxLen < 8) return false;
+  VuPacket pkt;
+  if (!decode_vu_packet(read_u32_le(data), read_u32_le(data + 4), addr, pkt)) return false;
+
+  result.length = 8;
+  switch (pkt.effective_branch) {
+    case VuBranchKind::Unconditional:
+      result.AddBranch(UnconditionalBranch, pkt.effective_target);
+      break;
+    case VuBranchKind::Call:
+      result.AddBranch(CallDestination, pkt.effective_target);
+      break;
+    case VuBranchKind::Return:
+      result.AddBranch(FunctionReturn);
+      break;
+    case VuBranchKind::IndirectJump:
+      result.AddBranch(IndirectBranch);
+      break;
+    case VuBranchKind::IndirectCall:
+      // Indirect call falls through after delay slot (addr + 16), same as MIPS jalr.
+      break;
+    case VuBranchKind::Conditional:
+      result.AddBranch(TrueBranch, pkt.effective_target);
+      result.AddBranch(FalseBranch, addr + 16);
+      break;
+    case VuBranchKind::None:
+      break;
+  }
+  // Set delaySlots AFTER AddBranch (AddBranch defaults delaySlot=0 and overwrites result.delaySlots!).
+  result.delaySlots = pkt.has_delay_slot ? 1 : 0;
+  return true;
+}
+
+bool VuArchitecture::GetInstructionText(const uint8_t* data, uint64_t addr, size_t& len,
+                                        std::vector<InstructionTextToken>& result) {
+  return GetInstructionTextWithContext(data, addr, len, nullptr, result);
+}
+
+bool VuArchitecture::GetInstructionTextWithContext(const uint8_t* data, uint64_t addr, size_t& len,
+                                                   VuFnCtx* context, std::vector<InstructionTextToken>& result) {
+  if (len < 8) return false;
+  VuPacket pkt;
+  if (!decode_vu_packet(read_u32_le(data), read_u32_le(data + 4), addr, pkt)) return false;
+  len = 8;
+  format_vu_packet(pkt, context, result);
+  return true;
+}
+
+bool VuArchitecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len,
+                                              LowLevelILFunction& il) {
+  if (len < 8) return false;
+  VuPacket pkt;
+  if (!decode_vu_packet(read_u32_le(data), read_u32_le(data + 4), addr, pkt)) return false;
+  len = 8;
+  return lift_vu_packet(pkt, nullptr, il);
+}
+
+void VuArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisContext& context) {
+  Ref<BinaryView> data = function->GetView();
+  Ref<Platform> funcPlatform = function->GetPlatform();
+  auto instrData = context.GetLifterInstructionData();
+  auto& directRefs = context.GetDirectCodeReferences();
+
+  std::queue<ArchAndAddr> blocksToProcess;
+  std::set<ArchAndAddr> seenBlocks;
+  std::map<ArchAndAddr, Ref<BasicBlock>> instrBlocks;
+  std::vector<Ref<BasicBlock>> allBlocks;
+
+  const ArchAndAddr startLoc(function->GetArchitecture(), function->GetStart());
+  blocksToProcess.push(startLoc);
+  seenBlocks.insert(startLoc);
+
+  size_t totalSize = 0;
+  const size_t maxSize = context.GetMaxFunctionSize();
+
+  while (!blocksToProcess.empty()) {
+    if (data->AnalysisIsAborted()) return;
+
+    ArchAndAddr loc = blocksToProcess.front();
+    blocksToProcess.pop();
+
+    // Check if this target lands inside an already-discovered block and split it.
+    if (auto existing = instrBlocks.find(loc); existing != instrBlocks.end()) {
+      Ref<BasicBlock> targetBlk = existing->second;
+      if (targetBlk->GetStart() != loc.address) {
+        Ref<BasicBlock> splitBlk = context.CreateBasicBlock(loc.arch, loc.address);
+        splitBlk->SetEnd(targetBlk->GetEnd());
+        splitBlk->SetCanExit(targetBlk->CanExit());
+        splitBlk->SetUndeterminedOutgoingEdges(targetBlk->HasUndeterminedOutgoingEdges());
+        splitBlk->SetHasInvalidInstructions(targetBlk->HasInvalidInstructions());
+        targetBlk->SetCanExit(true);
+        targetBlk->SetEnd(loc.address);
+
+        for (uint64_t j = loc.address; j < splitBlk->GetEnd(); j += 8) {
+          auto k = instrBlocks.find(ArchAndAddr(loc.arch, j));
+          if (k != instrBlocks.end() && k->second == targetBlk) k->second = splitBlk;
+        }
+        for (auto& e : targetBlk->GetPendingOutgoingEdges()) {
+          splitBlk->AddPendingOutgoingEdge(e.type, e.target, e.arch, e.fallThrough);
+        }
+        targetBlk->ClearPendingOutgoingEdges();
+        targetBlk->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, nullptr, true);
+
+        context.AddFunctionBasicBlock(splitBlk);
+        allBlocks.push_back(splitBlk);
+      }
+      continue;
+    }
+
+    Ref<BasicBlock> block = context.CreateBasicBlock(loc.arch, loc.address);
+    uint8_t delaySlotCount = 0;
+    bool delayEndsBlock = false;
+
+    while (true) {
+      if (data->AnalysisIsAborted()) return;
+
+      if (loc.address != block->GetStart()) {
+        if (auto existing = instrBlocks.find(loc); existing != instrBlocks.end()) {
+          Ref<BasicBlock> targetBlk = existing->second;
+          if (targetBlk->GetStart() == loc.address) {
+            block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, nullptr, true);
+            break;
+          }
+          Ref<BasicBlock> splitBlk = context.CreateBasicBlock(loc.arch, loc.address);
+          splitBlk->SetEnd(targetBlk->GetEnd());
+          splitBlk->SetCanExit(targetBlk->CanExit());
+          splitBlk->SetUndeterminedOutgoingEdges(targetBlk->HasUndeterminedOutgoingEdges());
+          splitBlk->SetHasInvalidInstructions(targetBlk->HasInvalidInstructions());
+          targetBlk->SetCanExit(true);
+          targetBlk->SetEnd(loc.address);
+
+          for (uint64_t j = loc.address; j < splitBlk->GetEnd(); j += 8) {
+            auto k = instrBlocks.find(ArchAndAddr(loc.arch, j));
+            if (k != instrBlocks.end() && k->second == targetBlk) k->second = splitBlk;
+          }
+          for (auto& e : targetBlk->GetPendingOutgoingEdges()) {
+            splitBlk->AddPendingOutgoingEdge(e.type, e.target, e.arch, e.fallThrough);
+          }
+          targetBlk->ClearPendingOutgoingEdges();
+          targetBlk->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, nullptr, true);
+
+          seenBlocks.insert(loc);
+          context.AddFunctionBasicBlock(splitBlk);
+          allBlocks.push_back(splitBlk);
+          block->AddPendingOutgoingEdge(UnconditionalBranch, loc.address, nullptr, true);
+          break;
+        }
+      }
+
+      uint8_t opcode[8];
+      if (data->Read(opcode, loc.address, 8) < 8) {
+        block->SetHasInvalidInstructions(true);
+        break;
+      }
+
+      InstructionInfo info;
+      if (!loc.arch->GetInstructionInfo(opcode, loc.address, 8, info) || info.length != 8) {
+        block->SetHasInvalidInstructions(true);
+        break;
+      }
+
+      bool endsBlock = false;
+      if (!delaySlotCount) {
+        instrBlocks[loc] = block;
+        for (size_t i = 0; i < info.branchCount; ++i) {
+          switch (info.branchType[i]) {
+            case UnconditionalBranch:
+            case TrueBranch:
+            case FalseBranch: {
+              endsBlock = true;
+              const uint64_t tgt = info.branchTarget[i];
+              if (data->IsValidOffset(tgt) && data->IsOffsetBackedByFile(tgt)) {
+                ArchAndAddr target(loc.arch, tgt);
+                directRefs[tgt].insert(loc);
+                block->AddPendingOutgoingEdge(info.branchType[i], tgt, loc.arch);
+                if (seenBlocks.insert(target).second) {
+                  blocksToProcess.push(target);
+                }
+              }
+              break;
+            }
+            case CallDestination: {
+              const uint64_t tgt = info.branchTarget[i];
+              if (data->IsValidOffset(tgt) && data->IsOffsetBackedByFile(tgt)) {
+                directRefs[tgt].insert(loc);
+                data->AddFunctionForAnalysis(funcPlatform, tgt);
+              }
+              break;
+            }
+            case FunctionReturn:
+              endsBlock = true;
+              break;
+            case IndirectBranch:
+              endsBlock = true;
+              block->SetUndeterminedOutgoingEdges(true);
+              break;
+            default:
+              break;
+          }
+        }
+      }
+
+      if (instrData) instrData->Append(block, std::span<const uint8_t>(opcode, 8));
+      loc.address += 8;
+      totalSize += 8;
+      if (maxSize && totalSize > maxSize) {
+        context.SetMaxSizeReached(true);
+        break;
+      }
+
+      if (delaySlotCount) {
+        --delaySlotCount;
+        if (!delaySlotCount && delayEndsBlock) break;
+      } else {
+        delaySlotCount = info.delaySlots;
+        delayEndsBlock = endsBlock;
+        if (!delaySlotCount && endsBlock) break;
+      }
+    }
+
+    if (loc.address != block->GetStart()) {
+      block->SetEnd(loc.address);
+      context.AddFunctionBasicBlock(block);
+      allBlocks.push_back(block);
+    }
+  }
+
+  auto fnCtx = build_vu_fn_context(data, allBlocks, instrData);
+  if (auto* raw = fnCtx.release(); !SetFunctionArchContext(context, raw)) {
+    delete raw;
+  }
+  context.Finalize();
+}
+
+bool VuArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifterContext& context) {
+  Ref<BinaryView> data = context.GetView();
+  auto blocks = context.GetBasicBlocks();
+  Ref<LifterInstructionData> lifterData = context.GetLifterInstructionData();
+  FastBasicBlockMap<DataBuffer> fallbackBufs(blocks);
+
+  // Lazily rebuild VuFnCtx if nullptr (e.g. after .bndb reopen without reanalysis).
+  std::unique_ptr<VuFnCtx> rebuiltCtx;
+  const VuFnCtx* fnCtx = GetFunctionArchContext(context);
+  if (!fnCtx) {
+    rebuiltCtx = build_vu_fn_context(data, blocks, lifterData);
+    fnCtx = rebuiltCtx.get();
+  }
+
+  for (auto& blk : blocks) {
+    function->SetCurrentSourceBlock(blk);
+    context.PrepareBlockTranslation(function, blk->GetArchitecture(), blk->GetStart());
+    if (BNLowLevelILLabel* lbl = function->GetLabelForAddress(blk->GetArchitecture(), blk->GetStart())) {
+      function->MarkLabel(*lbl);
+    }
+
+    const uint64_t blkStart = blk->GetStart();
+    const uint64_t blkEnd = blk->GetEnd();
+    const uint8_t* blkBytes = nullptr;
+    size_t blkBytesLen = 0;
+    if (lifterData) {
+      auto sp = lifterData->Get(blk, blkStart);
+      if (sp.size() >= (blkEnd - blkStart)) {
+        blkBytes = sp.data();
+        blkBytesLen = sp.size();
+      }
+    }
+    if (!blkBytes) {
+      DataBuffer& buf = fallbackBufs[blk];
+      if (buf.GetLength() == 0) buf = data->ReadBuffer(blkStart, blkEnd - blkStart);
+      blkBytes = static_cast<const uint8_t*>(buf.GetData());
+      blkBytesLen = buf.GetLength();
+    }
+
+    for (uint64_t addr = blkStart; addr < blkEnd;) {
+      if (data->AnalysisIsAborted()) return false;
+      function->SetCurrentAddress(blk->GetArchitecture(), addr);
+
+      const size_t off = static_cast<size_t>(addr - blkStart);
+      if (!blkBytes || off + 8 > blkBytesLen) {
+        function->AddInstruction(function->AddExpr(LLIL_UNDEF, 0, 0));
+        break;
+      }
+
+      VuPacket pkt;
+      if (!decode_vu_packet(read_u32_le(blkBytes + off), read_u32_le(blkBytes + off + 4), addr, pkt)) {
+        function->AddInstruction(function->AddExpr(LLIL_UNDEF, 0, 0));
+        break;
+      }
+
+      size_t groupLen = 8;
+      if (pkt.has_delay_slot) {
+        VuPacket delayPkt;
+        const VuPacket* delayPtr = nullptr;
+        const uint64_t delayAddr = addr + 8;
+        if (delayAddr + 8 <= blkEnd && off + 16 <= blkBytesLen) {
+          if (decode_vu_packet(read_u32_le(blkBytes + off + 8), read_u32_le(blkBytes + off + 12), delayAddr,
+                               delayPkt)) {
+            delayPtr = &delayPkt;
+          }
+          groupLen = 16;
+        }
+        lift_vu_packet_with_delay(pkt, delayPtr, fnCtx, *function);
+      } else {
+        lift_vu_packet(pkt, fnCtx, *function);
+      }
+
+      addr += groupLen;
+    }
+
+    // Handle fallthrough between blocks when last instruction did not terminate flow.
+    const size_t cnt = function->GetInstructionCount();
+    const auto lastOp = (cnt > 0) ? function->GetInstruction(cnt - 1).operation : LLIL_NOP;
+    if (cnt == 0) {
+      function->AddInstruction(function->AddExpr(LLIL_UNDEF, 0, 0));
+    } else if (lastOp != LLIL_GOTO && lastOp != LLIL_JUMP && lastOp != LLIL_JUMP_TO && lastOp != LLIL_RET &&
+               lastOp != LLIL_IF && lastOp != LLIL_NORET) {
+      if (BNLowLevelILLabel* lbl = function->GetLabelForAddress(blk->GetArchitecture(), blkEnd)) {
+        function->AddInstruction(function->Goto(*lbl));
+      } else {
+        function->AddInstruction(function->Jump(function->ConstPointer(4, blkEnd)));
+      }
+    }
+  }
+
+  if (function->GetInstructionCount() == 0) {
+    function->AddInstruction(function->AddExpr(LLIL_UNDEF, 0, 0));
+  }
+  function->Finalize();
+  return true;
+}
+
+}  // namespace ps2psp::vu

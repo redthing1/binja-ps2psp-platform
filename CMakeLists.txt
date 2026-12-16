@@ -25,8 +25,13 @@ add_library(ps2psp_backend STATIC
   src/mips/mips_decode.cpp
   src/mips/mips_disasm.cpp
   src/mips/mips_lift.cpp
+  src/mips/mips_r5900_cop.cpp
   src/mips/mips_arch.cpp
   src/mips/mips_ext_stubs.cpp
+  src/vu/vu_decode.cpp
+  src/vu/vu_disasm.cpp
+  src/vu/vu_lift.cpp
+  src/vu/vu_arch.cpp
 )
 target_include_directories(ps2psp_backend PUBLIC src)
 target_link_libraries(ps2psp_backend PUBLIC binaryninjaapi ZLIB::ZLIB)
@@ -69,6 +74,7 @@ if(BUILD_TESTING)
   add_executable(ps2psp_platform_test
     test/test_main.cpp
     test/test_mips_decode_lift.cpp
+    test/test_vu_vliw.cpp
     src/plugin.cpp
   )
   target_include_directories(ps2psp_platform_test PRIVATE test)
