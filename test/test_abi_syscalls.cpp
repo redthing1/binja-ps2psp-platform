@@ -191,3 +191,68 @@ TEST_CASE("embedded OS databases (EE syscalls, IOP ordinals, zlib PSP NIDs) and 
   REQUIRE(exit_fn != nullptr);
   CHECK(!exit_fn->CanReturn().GetValue());
 }
+
+TEST_CASE("SDK database & prototype hardening: const pointees, short int, non-pure funcs, IOP structs, EE syscalls") {
+  // 1) Commercial EE syscalls: 0x00 RFU000_FullReset (noreturn), 0x3C SetupThread, 0x3D SetupHeap, no bogus 0x78.
+  auto* sys0 = ps2psp::data::lookup_ps2_ee_syscall(0x00);
+  REQUIRE(sys0 != nullptr);
+  CHECK(std::string(sys0->name) == "RFU000_FullReset");
+  CHECK(sys0->noreturn);
+  auto* sys3c = ps2psp::data::lookup_ps2_ee_syscall(0x3C);
+  REQUIRE(sys3c != nullptr);
+  CHECK(std::string(sys3c->name) == "SetupThread");
+  auto* sys3d = ps2psp::data::lookup_ps2_ee_syscall(0x3D);
+  REQUIRE(sys3d != nullptr);
+  CHECK(std::string(sys3d->name) == "SetupHeap");
+  auto* sys7b = ps2psp::data::lookup_ps2_ee_syscall(0x7B);
+  REQUIRE(sys7b != nullptr);
+  CHECK(std::string(sys7b->name) == "_ExecOSD");
+  CHECK(sys7b->noreturn);
+
+  // 2) `const char *` parses as pointer to const char (NOT `char * const`), and SDK funcs are non-pure!
+  auto psp_plat = Platform::GetByName("psp-allegrex");
+  auto psp_libs = psp_plat->GetTypeLibrariesByName("psp-sdk");
+  REQUIRE(!psp_libs.empty());
+  auto create_fn = psp_libs[0]->GetNamedObject(QualifiedName("sceKernelCreateThread"));
+  REQUIRE(create_fn != nullptr);
+  CHECK_MSG(!create_fn->IsPure().GetValue(), "SDK functions must be marked non-pure");
+  const auto params = create_fn->GetParameters();
+  REQUIRE(!params.empty());
+  auto p0 = params[0].type.GetValue();
+  REQUIRE(p0 && p0->GetClass() == PointerTypeClass);
+  CHECK_MSG(!p0->IsConst().GetValue(), "`const char *` pointer itself must NOT be const");
+  auto p0_child = p0->GetChildType().GetValue();
+  REQUIRE(p0_child != nullptr);
+  CHECK_MSG(p0_child->IsConst().GetValue(), "`const char *` pointee MUST be const");
+
+  // 3) IOP `unsigned short int` parses as 2-byte integer, ExitThread is noreturn, and IOP structs match ps2sdk sizes!
+  auto iop_plat = Platform::GetByName("ps2-iop");
+  auto iop_libs = iop_plat->GetTypeLibrariesByName("ps2-iop-sdk");
+  REQUIRE(!iop_libs.empty());
+  auto* iop_exit = ps2psp::data::lookup_ps2_iop_ordinal("thbase", 8);
+  REQUIRE(iop_exit != nullptr);
+  CHECK(std::string(iop_exit->name) == "ExitThread");
+  CHECK(iop_exit->noreturn);
+
+  auto check_struct_width = [&](const char* name, uint64_t expected_w) {
+    auto t = iop_libs[0]->GetNamedType(QualifiedName(name));
+    CHECK_MSG(t != nullptr, "missing IOP struct " << name);
+    if (!t) return;
+    CHECK_MSG(t->GetWidth() == expected_w, name << " width=" << t->GetWidth() << " expected=" << expected_w);
+  };
+  check_struct_width("iop_thread_info_t", 0x44);
+  check_struct_width("iop_sema_info_t", 0x20);
+  check_struct_width("iop_event_info_t", 0x1C);
+  check_struct_width("iop_mbx_status_t", 0x1C);
+  check_struct_width("SifRpcHeader_t", 0x10);
+  check_struct_width("SifRpcClientData_t", 0x28);
+  check_struct_width("SifRpcServerData_t", 0x44);
+  check_struct_width("SifRpcDataQueue_t", 0x18);
+
+  if (auto rtc_fn = iop_libs[0]->GetNamedObject(QualifiedName("aifRTCReadData"))) {
+    const auto rparams = rtc_fn->GetParameters();
+    REQUIRE(!rparams.empty());
+    CHECK_MSG(rparams[0].type->GetWidth() == 2,
+              "unsigned short int must parse as 2-byte uint16_t, got " << rparams[0].type->GetWidth());
+  }
+}

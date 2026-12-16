@@ -249,3 +249,109 @@ TEST_CASE("PS2 VU entry discovery workflow finds secondary microprogram after [E
   CHECK(bv->GetAnalysisFunction(plat, 0x0000) != nullptr);
   CHECK(bv->GetAnalysisFunction(plat, 0x0010) != nullptr);
 }
+
+TEST_CASE("renderer & workflow hardening: SceResult SSA propagation, no < SCE_ERROR_OK, EE syscall 0 & VU LOI entry") {
+  // 1) Caller of SceResult-returning stub compares local var `< 0` AND `== 0x80260001` (AUDIO):
+  //    - `< 0` MUST NOT render as `SCE_ERROR_OK`!
+  //    - `== 0x80260001` MUST render `SCE_ERROR(AUDIO, 0x0001)` via 1-hop SSA def -> callee return type!
+  //    0x08804000: stub `sceAudioWait` (typed `SceResult sceAudioWait(void)`): jr $ra; syscall 0x2001
+  //    0x08804008: caller (auto-typed int32_t!):
+  //      0x08: addiu $sp, $sp, -16
+  //      0x0C: sw    $ra, 0($sp)
+  //      0x10: jal   0x08804000
+  //      0x14: nop
+  //      0x18: bgez  $v0, +5 (-> 0x30)   // `if (v0 < 0)`
+  //      0x1C: nop
+  //      0x20: lui   $a0, 0x8026
+  //      0x24: ori   $a0, $a0, 0x0001
+  //      0x28: beq   $v0, $a0, +2 (-> 0x34)
+  //      0x2C: nop
+  //      0x30: addiu $v0, $zero, 1
+  //      0x34: lw    $ra, 0($sp)
+  //      0x38: jr    $ra
+  //      0x3C: addiu $sp, $sp, 16
+  const std::vector<uint32_t> psp_words = {
+      (REG_RA << 21) | 0x08u,                                         // 0x00: jr $ra
+      (0x2001u << 6) | 0x0Cu,                                         // 0x04: syscall 0x2001
+      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 0xFFF0u,      // 0x08: addiu $sp, $sp, -16
+      (0x2Bu << 26) | (REG_SP << 21) | (REG_RA << 16) | 0u,           // 0x0C: sw $ra, 0($sp)
+      (0x03u << 26) | (0x08804000u >> 2),                             // 0x10: jal 0x08804000
+      0u,                                                             // 0x14: nop
+      (0x01u << 26) | (REG_V0 << 21) | (0x01u << 16) | 5u,            // 0x18: bgez $v0, +5 -> 0x30
+      0u,                                                             // 0x1C: nop
+      (0x0Fu << 26) | (REG_A0 << 16) | 0x8026u,                       // 0x20: lui $a0, 0x8026
+      (0x0Du << 26) | (REG_A0 << 21) | (REG_A0 << 16) | 0x0001u,      // 0x24: ori $a0, $a0, 1
+      (0x04u << 26) | (REG_V0 << 21) | (REG_A0 << 16) | 2u,           // 0x28: beq $v0, $a0, +2 -> 0x34
+      0u,                                                             // 0x2C: nop
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 1u,         // 0x30: addiu $v0, $zero, 1
+      (0x23u << 26) | (REG_SP << 21) | (REG_RA << 16) | 0u,           // 0x34: lw $ra, 0($sp)
+      (REG_RA << 21) | 0x08u,                                         // 0x38: jr $ra
+      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 16u,          // 0x3C: addiu $sp, $sp, 16
+  };
+  auto psp_plat = Platform::GetByName("psp-allegrex");
+  auto bv = make_code_view(psp_plat, 0x08804000, psp_words);
+  auto psp_libs = psp_plat->GetTypeLibrariesByName("psp-sdk");
+  REQUIRE(!psp_libs.empty());
+  Ref<Type> sce_res = Type::NamedType(QualifiedName("SceResult"), psp_libs[0]->GetNamedType(QualifiedName("SceResult")));
+  auto stub = bv->GetAnalysisFunction(psp_plat, 0x08804000);
+  REQUIRE(stub != nullptr);
+  TypeBuilder tb = TypeBuilder::FunctionType(sce_res, psp_plat->GetDefaultCallingConvention(), {});
+  tb.SetPure(Confidence<bool>(false, BN_FULL_CONFIDENCE));
+  stub->SetUserType(tb.Finalize());
+  auto caller = bv->AddFunctionForAnalysis(psp_plat, 0x08804008);
+  REQUIRE(caller != nullptr);
+  bv->UpdateAnalysisAndWait();
+
+  const std::string hlil = dump_hlil(caller);
+  CHECK_MSG(hlil.find("SCE_ERROR(AUDIO, 0x0001)") != std::string::npos,
+            "expected SSA-propagated SCE_ERROR(AUDIO, 0x0001) in caller HLIL:\n" << hlil);
+  CHECK_MSG(hlil.find("SCE_ERROR_OK") == std::string::npos,
+            "ordered `< 0` / `>= 0` comparison must NOT render SCE_ERROR_OK:\n" << hlil);
+
+  // 2) Truncated 28-byte IopModHeader must render cleanly without reading uninitialized stack bytes (ASan check).
+  std::vector<uint8_t> short_mod(28, 0);
+  short_mod[26] = 'o';
+  short_mod[27] = 'k';
+  Ref<BinaryView> raw_short = new BinaryData(new FileMetadata(), short_mod.data(), short_mod.size());
+  auto iop_libs = Platform::GetByName("ps2-iop")->GetTypeLibrariesByName("ps2-iop-sdk");
+  REQUIRE(!iop_libs.empty());
+  const std::string sim =
+      render_data_text(raw_short, 0, iop_libs[0]->GetNamedType(QualifiedName("IopModHeader")), "IopModHeader");
+  CHECK_MSG(sim.find("\"ok\"") != std::string::npos, "short IopModHeader=" << sim);
+
+  // 3) EE syscall 0x00 (RFU000_FullReset, noreturn, non-pure) + delay-slot `jr $ra; syscall` thunk recognition.
+  const std::vector<uint32_t> ee_words = {
+      0x24030000u, 0x0000000Cu, 0x03E00008u, 0x00000000u,  // +0x00: RFU000_FullReset (sys 0)
+      0x03E00008u, 0x0000000Cu, 0x00000000u, 0x00000000u,  // +0x10: delay-slot syscall thunk (`jr $ra; syscall`)
+      (0x02u << 26) | (0x00100010u >> 2), 0x24030042u, 0u, 0u,  // +0x20: j thunk; addiu $v1, $zero, 0x42 (SignalSema)
+  };
+  auto ee_plat = Platform::GetByName("ps2-ee");
+  auto ebv = make_code_view(ee_plat, 0x00100000, ee_words);
+  ps2psp::analysis::run_ps2_ee_analysis(ebv);
+  ebv->UpdateAnalysisAndWait();
+  auto rfu0 = ebv->GetSymbolByRawName("RFU000_FullReset");
+  REQUIRE(rfu0 != nullptr);
+  CHECK(rfu0->GetAddress() == 0x00100000u);
+  auto rfu0_fn = ebv->GetAnalysisFunction(ee_plat, 0x00100000u);
+  REQUIRE(rfu0_fn != nullptr);
+  CHECK(!rfu0_fn->CanReturn().GetValue());
+  CHECK(!rfu0_fn->IsPure().GetValue());
+  auto sig_ds = ebv->GetSymbolByRawName("SignalSema");
+  REQUIRE(sig_ds != nullptr);
+  CHECK(sig_ds->GetAddress() == 0x00100020u);
+
+  // 4) VU entry discovery must NOT skip `nop | loi 0.0` (hi=0x800002FF, lo=0) as NOP padding!
+  const std::vector<uint32_t> vu_words = {
+      0x8000033Cu, 0x400002FFu,  // 0x0000: [E] nop | nop
+      0x8000033Cu, 0x000002FFu,  // 0x0008: nop | nop (delay)
+      0x00000000u, 0x800002FFu,  // 0x0010: [I] nop | loi 0.0f  <-- real entry point!
+      0x8000033Cu, 0x400002FFu,  // 0x0018: [E] nop | nop
+      0x8000033Cu, 0x000002FFu,  // 0x0020: nop | nop (delay)
+  };
+  auto vu_plat = Platform::GetByName("ps2-vu1");
+  auto vbv = make_code_view(vu_plat, 0x0000, vu_words);
+  ps2psp::analysis::run_vu_entry_discovery(vbv);
+  vbv->UpdateAnalysisAndWait();
+  CHECK_MSG(vbv->GetAnalysisFunction(vu_plat, 0x0010) != nullptr,
+            "VU entry discovery must not skip [I] nop | loi 0.0 as NOP padding");
+}

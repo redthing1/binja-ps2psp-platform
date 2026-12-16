@@ -335,3 +335,76 @@ TEST_CASE("ps2-vu MAC/Status/CLIP flags, vf00 flag update, ISW 32-bit zeroing, a
   CHECK(has_fsqrt_for_eleng);
   CHECK(wrote_vf8_x);
 }
+
+TEST_CASE("ps2-vu hardening: temp-free ILW HLIL, VI_BACKUP reset across BAL, and VU0 4KiB wrap") {
+  auto vu = Architecture::GetByName("ps2-vu");
+  REQUIRE(vu != nullptr);
+
+  // 1) `nop | ilw.x vi01, 0(vi00)` + `nop | iaddiu vi02, vi01, 5` + `nop [E] | isw.x vi02, 1(vi00)`
+  //    Direct emission must NOT leak `temp8` into HLIL!
+  const uint32_t ilw_v1 = vu_lower_op(0x04, 0x8 /* .x */, 1 /* vi01 */, 0 /* vi00 */, 0);
+  const uint32_t iaddiu_v2 = (0x08u << 25) | (1u << 11) | (2u << 16) | 5u;  // iaddiu vi02, vi01, 5
+  const uint32_t isw_v2 = vu_lower_op(0x05, 0x8 /* .x */, 2 /* vi02 */, 0 /* vi00 */, 1);
+  const uint32_t e_nop = (1u << 30) | VU_UPPER_NOP;
+
+  auto bv1 = make_vu_view(vu, 0x0, {{ilw_v1, VU_UPPER_NOP}, {iaddiu_v2, VU_UPPER_NOP}, {isw_v2, e_nop}, {VU_LOWER_NOP, VU_UPPER_NOP}});
+  auto f1 = bv1->GetAnalysisFunction(bv1->GetDefaultPlatform(), 0x0);
+  REQUIRE(f1 != nullptr);
+  const std::string hlil1 = ps2psp::test::dump_hlil(f1);
+  CHECK_MSG(hlil1.find("temp") == std::string::npos, "VU HLIL must not leak staging temp vars:\n" << hlil1);
+
+  // 2) `BAL vi15, +3` followed by `iaddi vi01, vi01, -1` in BAL delay slot, then `ibne vi01, vi00, +1`:
+  //    MUST NOT falsely flag [stale vi01] across a call boundary!
+  //    0x00: bal vi15, +3 (target = 0x08 + 24 = 0x20)
+  //    0x08: iaddi vi01, vi01, -1 (BAL delay slot!)
+  //    0x10: ibne vi01, vi00, -2 -> 0x08 (wait: +1 -> 0x20)
+  //    0x18: [E] nop | nop (wait: delay slot of ibne)
+  //    0x20: [E] nop | nop (callee / target)
+  //    0x28: nop | nop
+  const uint32_t bal_20 = (0x21u << 25) | (15u << 16) | 3u;
+  const uint32_t iaddi_m1 = vu_lower_40(0, 1, 0x1F, 0x0C, 0x3C);  // iaddi vi01, vi01, -1
+  const uint32_t ibne_20 = (0x29u << 25) | (0u << 16) | (1u << 11) | 1u;
+  auto bv2 = make_vu_view(vu, 0x0, {
+      {bal_20, VU_UPPER_NOP},
+      {iaddi_m1, VU_UPPER_NOP},
+      {ibne_20, VU_UPPER_NOP},
+      {VU_LOWER_NOP, VU_UPPER_NOP},
+      {VU_LOWER_NOP, e_nop},
+      {VU_LOWER_NOP, VU_UPPER_NOP},
+  });
+  auto f2 = bv2->GetAnalysisFunction(bv2->GetDefaultPlatform(), 0x0);
+  REQUIRE(f2 != nullptr);
+  auto lifted2 = f2->GetLiftedIL();
+  REQUIRE(lifted2 != nullptr);
+  bool saw_false_vi_backup = false;
+  for (size_t i = 0; i < lifted2->GetInstructionCount(); ++i) {
+    auto ins = lifted2->GetInstruction(i);
+    if (ins.operation == LLIL_SET_REG && ins.GetDestRegister<LLIL_SET_REG>() == LLIL_TEMP(22)) {
+      saw_false_vi_backup = true;
+    }
+  }
+  CHECK_MSG(!saw_false_vi_backup, "BAL delay-slot vi write must NOT trigger false VI_BACKUP across call return");
+
+  // 3) Non-zero VMA BAL link index wraps within 16 KiB micro-memory ((fallthrough & 0x3FFF) >> 3).
+  auto bv3 = make_vu_view(vu, 0x11008000, {
+      {bal_20, VU_UPPER_NOP},
+      {VU_LOWER_NOP, VU_UPPER_NOP},
+      {VU_LOWER_NOP, e_nop},
+      {VU_LOWER_NOP, VU_UPPER_NOP},
+      {VU_LOWER_NOP, e_nop},
+      {VU_LOWER_NOP, VU_UPPER_NOP},
+  });
+  auto f3 = bv3->GetAnalysisFunction(bv3->GetDefaultPlatform(), 0x11008000);
+  REQUIRE(f3 != nullptr);
+  auto lifted3 = f3->GetLiftedIL();
+  REQUIRE(lifted3 != nullptr);
+  bool saw_wrapped_link = false;
+  for (size_t i = 0; i < lifted3->GetInstructionCount(); ++i) {
+    auto ins = lifted3->GetInstruction(i);
+    if (ins.operation == LLIL_SET_REG && ins.GetDestRegister<LLIL_SET_REG>() == vi_reg(15)) {
+      auto src = ins.GetSourceExpr<LLIL_SET_REG>();
+      if (src.operation == LLIL_CONST && src.GetConstant() == 2u) saw_wrapped_link = true;
+    }
+  }
+  CHECK_MSG(saw_wrapped_link, "BAL at 0x11008000 must write wrapped link index 2 (not 0x1002)");
+}

@@ -380,9 +380,122 @@ TEST_CASE("standalone GetInstructionLowLevelIL tolerates functionless LowLevelIL
   size_t len = sizeof(j_bytes);
   CHECK(ee->GetInstructionLowLevelIL(j_bytes, 0x00100000, len, *bare_il));
 
+  // R5900 COP2 branch-likely `bc2fl` standalone GetInstructionLowLevelIL must succeed (not fall into lift_r5900_cop2).
+  const uint8_t bc2fl_bytes[4] = {0x02, 0x00, 0x02, 0x49};
+  Ref<LowLevelILFunction> bare_bc2_il = new LowLevelILFunction(ee, nullptr);
+  size_t blen = sizeof(bc2fl_bytes);
+  CHECK(ee->GetInstructionLowLevelIL(bc2fl_bytes, 0x00100000, blen, *bare_bc2_il));
+
   // VU unconditional branch `b +4 | nop`
   const uint8_t vu_b[8] = {0x04, 0x00, 0x00, 0x40, 0xFF, 0x02, 0x00, 0x00};
   Ref<LowLevelILFunction> bare_vu_il = new LowLevelILFunction(vu, nullptr);
   size_t vlen = sizeof(vu_b);
   CHECK(vu->GetInstructionLowLevelIL(vu_b, 0x0000, vlen, *bare_vu_il));
+}
+
+TEST_CASE("MIPS core hardening: jr $ra + lq delay slot isolation, bltzal mid-block, jalr CFG & $zero, patcher guards") {
+  auto ee = Architecture::GetByName("ps2-r5900");
+  auto psp = Architecture::GetByName("psp-allegrex");
+  REQUIRE(ee && psp);
+
+  // 1) `jr $ra; lq $ra, 0($sp)` — return target MUST snapshot $ra BEFORE delay-slot `lq` overwrites $ra,
+  //    and `lq`'s internal temp must NOT collide with kBranchTemp (temp 60)!
+  //    lq $ra, 0($sp): op=0x1E (30), rs=$sp(29), rt=$ra(31), imm=0
+  const uint32_t jr_ra = (REG_RA << 21) | 0x08u;
+  const uint32_t lq_ra_sp = (0x1Eu << 26) | (REG_SP << 21) | (REG_RA << 16);
+  auto bv1 = make_arch_code_view(ee, 0x00100000, {jr_ra, lq_ra_sp});
+  auto funcs1 = bv1->GetAnalysisFunctionList();
+  REQUIRE(funcs1.size() == 1);
+  auto f1 = funcs1[0];
+  auto il1 = f1->GetLiftedIL();
+  REQUIRE(il1 != nullptr);
+  int snap_idx = -1, lq_ra_idx = -1, ret_idx = -1;
+  bool ret_uses_branch_temp = false;
+  for (size_t i = 0; i < il1->GetInstructionCount(); ++i) {
+    auto ins = il1->GetInstruction(i);
+    if (ins.operation == LLIL_SET_REG) {
+      const uint32_t dst = ins.GetDestRegister<LLIL_SET_REG>();
+      if (dst == LLIL_TEMP(60)) snap_idx = static_cast<int>(i);
+      if (dst == REG_RA) lq_ra_idx = static_cast<int>(i);
+    } else if (ins.operation == LLIL_RET) {
+      ret_idx = static_cast<int>(i);
+      ins.VisitExprs([&](const LowLevelILInstruction& e) {
+        if (e.operation == LLIL_REG && e.GetSourceRegister<LLIL_REG>() == LLIL_TEMP(60)) ret_uses_branch_temp = true;
+        return true;
+      });
+    }
+  }
+  CHECK(snap_idx >= 0);
+  CHECK(lq_ra_idx > snap_idx);
+  CHECK(ret_idx > lq_ra_idx);
+  CHECK(ret_uses_branch_temp);
+
+  // 2) `bltzal $zero, .+4; nop; jr $ra; nop` — always-false link branch sets $ra = fallthrough and continues cleanly.
+  const uint32_t bltzal_zero = (0x01u << 26) | (REG_ZERO << 21) | (0x10u << 16) | 1u;
+  const uint32_t jalr_t9 = (REG_T9 << 21) | (REG_RA << 11) | 0x09u;
+  const uint32_t jalr_zero_ra = (REG_RA << 21) | (REG_ZERO << 11) | 0x09u;  // jalr $zero, $ra -> return!
+  auto bv2 = make_arch_code_view(ee, 0x00100100, {bltzal_zero, 0u, jalr_t9, 0u, jalr_zero_ra, 0u});
+  auto funcs2 = bv2->GetAnalysisFunctionList();
+  REQUIRE(funcs2.size() == 1);
+  auto f2 = funcs2[0];
+  // Function must reach the trailing jalr $zero, $ra at 0x00100110 (CFG did NOT truncate after bltzal or jalr!)
+  bool reached_end = false;
+  for (const auto& bb : f2->GetBasicBlocks()) {
+    if (bb->GetStart() <= 0x00100110 && bb->GetEnd() > 0x00100110) reached_end = true;
+  }
+  CHECK_MSG(reached_end, "expected CFG to reach 0x00100110 past bltzal and jalr $t9");
+  auto il2 = f2->GetLiftedIL();
+  REQUIRE(il2 != nullptr);
+  bool saw_ret = false;
+  for (size_t i = 0; i < il2->GetInstructionCount(); ++i) {
+    if (il2->GetInstruction(i).operation == LLIL_RET) saw_ret = true;
+  }
+  CHECK_MSG(saw_ret, "expected jalr $zero, $ra to lift as LLIL_RET");
+
+  // 3) R5900 `pmaddw` reads LO/HI and `cfc2` sign-extends 16-bit VI register.
+  //    pmaddw $v0, $a0, $a1: MMI(0x1C), rs=$a0(4), rt=$a1(5), rd=$v0(2), sa=0x00, fn=0x09 (MMI2)
+  //    cfc2 $v1, $vi01: COP2(0x12), rs=0x02(CFC2), rt=$v1(3), rd=1(vi01)
+  const uint32_t pmaddw = (0x1Cu << 26) | (REG_A0 << 21) | (REG_A1 << 16) | (REG_V0 << 11) | (0x00u << 6) | 0x09u;
+  const uint32_t cfc2_vi1 = (0x12u << 26) | (0x02u << 21) | (REG_V1 << 16) | (1u << 11);
+  auto bv3 = make_arch_code_view(ee, 0x00100200, {pmaddw, cfc2_vi1, jr_ra, 0u});
+  auto funcs3 = bv3->GetAnalysisFunctionList();
+  REQUIRE(funcs3.size() == 1);
+  auto f3 = funcs3[0];
+  auto il3 = f3->GetLiftedIL();
+  REQUIRE(il3 != nullptr);
+  bool pmaddw_reads_lo = false, cfc2_sx = false;
+  for (size_t i = 0; i < il3->GetInstructionCount(); ++i) {
+    auto ins = il3->GetInstruction(i);
+    if (ins.address == 0x00100200) {
+      ins.VisitExprs([&](const LowLevelILInstruction& e) {
+        if ((e.operation == LLIL_REG && e.GetSourceRegister<LLIL_REG>() == REG_LO) ||
+            (e.operation == LLIL_REG_SPLIT && e.GetLowRegister<LLIL_REG_SPLIT>() == REG_LO)) {
+          pmaddw_reads_lo = true;
+        }
+        return true;
+      });
+    } else if (ins.address == 0x00100204) {
+      ins.VisitExprs([&](const LowLevelILInstruction& e) {
+        if (e.operation == LLIL_SX) cfc2_sx = true;
+        return true;
+      });
+    }
+  }
+  CHECK_MSG(pmaddw_reads_lo, "pmaddw must read LO/HI accumulator registers");
+  CHECK_MSG(cfc2_sx, "cfc2 reading 16-bit VI register must sign-extend");
+
+  // 4) Patcher guards: reject branch-likely in IsNeverBranchPatchAvailable, accept VFPU bvt in InvertBranch.
+  auto to_bytes = [](uint32_t w) -> std::vector<uint8_t> {
+    return {static_cast<uint8_t>(w), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w >> 16),
+            static_cast<uint8_t>(w >> 24)};
+  };
+  const auto beql_b = to_bytes((0x14u << 26) | (REG_A0 << 21) | (REG_A1 << 16) | 2u);
+  CHECK(!ee->IsNeverBranchPatchAvailable(beql_b.data(), 0x00100000, 4));
+  CHECK(ee->IsInvertBranchPatchAvailable(beql_b.data(), 0x00100000, 4));
+
+  auto bvt_b = to_bytes((0x12u << 26) | (0x08u << 21) | (1u << 16) | 2u);  // bvt 0, +2
+  CHECK(psp->IsInvertBranchPatchAvailable(bvt_b.data(), 0x08804000, 4));
+  CHECK(psp->InvertBranch(bvt_b.data(), 0x08804000, 4));
+  CHECK((bvt_b[2] & 1u) == 0u);  // flipped to bvf (tf bit cleared)
+  CHECK(!ee->IsSkipAndReturnValuePatchAvailable(beql_b.data(), 0x00100000, 4));
 }

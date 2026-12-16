@@ -755,9 +755,15 @@ bool MipsArchitecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, si
       result.AddBranch(FalseBranch, addr + 8);
       break;
     case BranchKind::Call:
-    case BranchKind::ConditionalCall:
-      result.AddBranch(CallDestination, insn.target);
+    case BranchKind::ConditionalCall: {
+      const bool never_taken_link =
+          (insn.op == MipsOp::Bltzal || insn.op == MipsOp::Bltzall) && insn.rs == REG_ZERO;
+      const bool pic_get_pc = (insn.target == addr + 8);
+      if (!never_taken_link && !pic_get_pc) {
+        result.AddBranch(CallDestination, insn.target);
+      }
       break;
+    }
     case BranchKind::Return:
       result.AddBranch(FunctionReturn);
       break;

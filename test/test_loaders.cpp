@@ -608,3 +608,145 @@ TEST_CASE("negative loader guards: generic Linux MIPS32 ELF and encrypted ~PSP/~
     CHECK(vt->GetName() != "PSP");
   }
 }
+
+TEST_CASE("loader hardening: per-section RX/RW perms under RWX PT_LOAD, multi-seg PRX GPREL16/HI16, IOP KSEG1 & non-pure") {
+  // 1) Per-section permissions under single RWX PT_LOAD (like commercial PSP BOOT.BIN):
+  //    .text (AX) MUST be non-writable + executable; .data (WA) MUST be writable + non-executable!
+  SynthElf se;
+  se.bytes.resize(0x0C, 0);  // pad 52 + 32 = 84 (0x54) -> 0x60
+  const uint32_t load_off = 0x60;
+  // .text @ 0x08804000 (0x10 bytes): jr $ra; nop; nop; nop
+  push_u32(se.bytes, (REG_RA << 21) | 0x08u);
+  push_u32(se.bytes, 0u);
+  push_u32(se.bytes, 0u);
+  push_u32(se.bytes, 0u);
+  // .data @ 0x08804010 (0x10 bytes): ASCII text that must NOT be executable
+  const char msg[16] = "hello_data_str!";
+  se.bytes.insert(se.bytes.end(), msg, msg + 16);
+
+  se.phdrs.push_back({kPtLoad, load_off, 0x08804000, 0, 0x20, 0x20, kPfR | kPfW | kPfX, 0x10});
+  se.shdrs.push_back({});
+  auto add_sh = [&](const char* name, uint32_t flags, uint32_t addr, uint32_t off, uint32_t sz) {
+    Elf32Shdr s;
+    s.sh_name = se.add_shstr(name);
+    s.sh_type = 1;
+    s.sh_flags = flags;
+    s.sh_addr = addr;
+    s.sh_offset = off;
+    s.sh_size = sz;
+    se.shdrs.push_back(s);
+  };
+  add_sh(".text", kShfAlloc | kShfExecinstr, 0x08804000, load_off, 0x10);
+  add_sh(".data", kShfAlloc | kShfWrite, 0x08804010, load_off + 0x10, 0x10);
+
+  auto blob = se.finalize(kElfEtExec, 0x08804000, 0x10A23001u);
+  auto bv = open_bytes_auto(blob, "PSP");
+  REQUIRE(bv != nullptr);
+  CHECK_MSG(!bv->IsOffsetWritable(0x08804000), ".text (AX) must NOT inherit PF_W from RWX PT_LOAD");
+  CHECK(bv->IsOffsetExecutable(0x08804000));
+  CHECK_MSG(!bv->IsOffsetExecutable(0x08804010), ".data (WA) must NOT inherit PF_X from RWX PT_LOAD");
+  CHECK(bv->IsOffsetWritable(0x08804010));
+  // Verify PSP DMAC MMIO register (0xBC800000) is mapped & defined!
+  auto dmac = bv->GetSymbolByRawName("DMAC_INT_STAT");
+  REQUIRE(dmac != nullptr);
+  CHECK(dmac->GetAddress() == 0xBC800000u);
+
+  // 2) Multi-segment PRX Type A: seg0 @ orig 0x0, seg1 @ orig 0x100 -> mapped 0x08804000 & 0x08804100;
+  //    GPREL16 stays untouched; HI16 pairs across intervening R_MIPS_NONE; target seg1 uses segs[1].mapped_vaddr!
+  SynthElf prx;
+  // 3 PHDRs: seg0 PT_LOAD, seg1 PT_LOAD, PT_PSPREL1 -> 52 + 96 = 148 (0x94), pad to 0xA0.
+  prx.bytes.resize(0x0C, 0);
+  const uint32_t s0_off = 0xA0;
+  // seg0 (+0x00..+0x17):
+  //   +0x00: lui  $a0, 0          (HI16 targeting seg1 -> 0x08804100 + 0x10 = 0x08804110 -> hi=0x0880)
+  //   +0x04: lw   $a1, -0x7F00($gp) (R_MIPS_GPREL16 -> MUST remain -0x7F00 = 0x8100!)
+  //   +0x08: addiu $a0, $a0, 0x10 (LO16 targeting seg1 -> 0x4110)
+  //   +0x0C: jr $ra; nop
+  push_u32(prx.bytes, (0x0Fu << 26) | (REG_A0 << 16) | 0u);
+  push_u32(prx.bytes, (0x23u << 26) | (REG_GP << 21) | (REG_A1 << 16) | 0x8100u);
+  push_u32(prx.bytes, (0x09u << 26) | (REG_A0 << 21) | (REG_A0 << 16) | 0x0010u);
+  push_u32(prx.bytes, (REG_RA << 21) | 0x08u);
+  push_u32(prx.bytes, 0u);
+  const uint32_t s0_sz = 0x14;
+  // seg1 (+0x00..+0x1F) @ orig vaddr 0x100 -> mapped 0x08804100:
+  const uint32_t s1_off = 0x94 + static_cast<uint32_t>(prx.bytes.size());
+  for (int i = 0; i < 8; ++i) push_u32(prx.bytes, 0x11223344u);
+  const uint32_t s1_sz = 0x20;
+  // Type A relocs: HI16(+0x00, ofs=0, addr=1), GPREL16(+0x04, ofs=0, addr=1), NONE(+0x00), LO16(+0x08, ofs=0, addr=1)
+  const uint32_t rel_off = 0x94 + static_cast<uint32_t>(prx.bytes.size());
+  auto add_r = [&](uint32_t off, uint8_t ty, uint8_t oseg, uint8_t aseg) {
+    push_u32(prx.bytes, off);
+    push_u32(prx.bytes, static_cast<uint32_t>(ty) | (static_cast<uint32_t>(oseg) << 8) |
+                            (static_cast<uint32_t>(aseg) << 16));
+  };
+  add_r(0x00, 5, 0, 1);  // HI16 -> addr_seg 1!
+  add_r(0x04, 7, 0, 1);  // GPREL16 -> MUST be no-op!
+  add_r(0x00, 0, 0, 0);  // intervening R_MIPS_NONE
+  add_r(0x08, 6, 0, 1);  // LO16 -> addr_seg 1!
+  const uint32_t rel_sz = 4u * 8u;
+
+  prx.phdrs.push_back({kPtLoad, s0_off, 0x000, 0, s0_sz, s0_sz, kPfR | kPfX, 0x100});
+  prx.phdrs.push_back({kPtLoad, s1_off, 0x100, 0, s1_sz, s1_sz, kPfR | kPfW, 0x100});
+  prx.phdrs.push_back({kPtPspRel1, rel_off, 0, 0, rel_sz, 0, kPfR, 4});
+
+  auto prx_blob = prx.finalize(kElfEtScePrx, 0, 0x10A23001u);
+  auto pbv = open_bytes_auto(prx_blob, "PSP");
+  REQUIRE(pbv != nullptr);
+  uint8_t wb[4];
+  REQUIRE(pbv->Read(wb, 0x08804000, 4) == 4);
+  CHECK((rd_u32_le(wb) & 0xFFFFu) == 0x0880u);
+  REQUIRE(pbv->Read(wb, 0x08804004, 4) == 4);
+  CHECK_MSG((rd_u32_le(wb) & 0xFFFFu) == 0x8100u, "R_MIPS_GPREL16 must not be modified on relocation");
+  REQUIRE(pbv->Read(wb, 0x08804008, 4) == 4);
+  CHECK_MSG((rd_u32_le(wb) & 0xFFFFu) == 0x4110u,
+            "multi-segment Type A LO16 to seg1 must add segs[1].mapped_vaddr (0x08804100)");
+
+  // 3) PS2 IOP IRX KSEG1 MMIO + non-pure import stub + ELF finalization cleanup (zero ghost functions < 0x10000!)
+  SynthElf irx;
+  irx.bytes.resize(0x0C, 0);
+  const uint32_t irx_off = 0x80;
+  push_u32(irx.bytes, (REG_RA << 21) | 0x08u);  // +0x00: _start
+  push_u32(irx.bytes, 0u);
+  // +0x08: 0x41E00000 import table for "thbase"
+  push_u32(irx.bytes, 0x41E00000u);
+  push_u32(irx.bytes, 0u);
+  push_u32(irx.bytes, 0x00000101u);
+  const char thb[8] = {'t', 'h', 'b', 'a', 's', 'e', 0, 0};
+  irx.bytes.insert(irx.bytes.end(), thb, thb + 8);
+  // +0x1C: ExitThread (ord 8 -> noreturn + non-pure!)
+  push_u32(irx.bytes, 0x03E00008u);
+  push_u32(irx.bytes, 0x24000008u);
+  push_u32(irx.bytes, 0u);
+  push_u32(irx.bytes, 0u);
+  const uint32_t irx_sz = static_cast<uint32_t>(irx.bytes.size() - 0x0C);
+
+  const uint32_t imod_off = 0x74 + static_cast<uint32_t>(irx.bytes.size());
+  push_u32(irx.bytes, 0xFFFFFFFFu);
+  push_u32(irx.bytes, 0x0u);
+  push_u32(irx.bytes, 0x0u);
+  push_u32(irx.bytes, irx_sz);
+  push_u32(irx.bytes, 0u);
+  push_u32(irx.bytes, 0u);
+  push_u16(irx.bytes, 0x0101u);
+  const char iname[] = "kseg1_drv";
+  irx.bytes.insert(irx.bytes.end(), iname, iname + sizeof(iname));
+
+  irx.phdrs.push_back({kPtSceIopMod, imod_off, 0, 0, 26 + sizeof(iname), 0, kPfR, 4});
+  irx.phdrs.push_back({kPtLoad, irx_off, 0, 0, irx_sz, irx_sz, kPfR | kPfW | kPfX, 4});
+  auto irx_blob = irx.finalize(kElfEtSceIopRelExec, 0, 0);
+
+  auto ibv = open_bytes_auto(irx_blob, "ELF");
+  REQUIRE(ibv != nullptr);
+  CHECK(ibv->GetDefaultPlatform()->GetName() == "ps2-iop");
+  for (const auto& fn : ibv->GetAnalysisFunctionList()) {
+    CHECK_MSG(fn->GetStart() >= 0x00010000u,
+              "ELF finalization must wipe ghost pre-rebase function at 0x" << std::hex << fn->GetStart());
+  }
+  auto istat = ibv->GetSymbolByRawName("IOP_I_STAT");
+  REQUIRE(istat != nullptr);
+  CHECK(istat->GetAddress() == 0xBF801070u);
+  auto iexit = ibv->GetAnalysisFunction(ibv->GetDefaultPlatform(), 0x0001001Cu);
+  REQUIRE(iexit != nullptr);
+  CHECK(!iexit->CanReturn().GetValue());
+  CHECK(!iexit->IsPure().GetValue());
+}

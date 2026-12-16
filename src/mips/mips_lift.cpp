@@ -291,10 +291,10 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
   if (insn.op >= MipsOp::MmiMadd && insn.op <= MipsOp::Pexcw) {
     return lift_r5900_mmi(insn, il);
   }
-  if (insn.op >= MipsOp::Lqc2 && insn.op <= MipsOp::Vrxor) {
+  if (insn.op >= MipsOp::Lqc2 && insn.op <= MipsOp::Vrxor && insn.branch_kind == BranchKind::None) {
     return lift_r5900_cop2(insn, addr, il);
   }
-  if (insn.op == MipsOp::VfpuOp) {
+  if (insn.op == MipsOp::VfpuOp && insn.branch_kind == BranchKind::None) {
     return lift_allegrex_vfpu(ctx, insn, addr, il);
   }
 
@@ -1047,6 +1047,12 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
 
   // Unconditional call (jal, or bal = bgezal $zero)
   if (br.branch_kind == BranchKind::Call) {
+    if (br.target == fallthrough) {
+      // PIC get-PC idiom (`bal .+4`): sets $ra = fallthrough without creating a spurious call.
+      il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
+      emit_delay();
+      return true;
+    }
     emit_delay();
     il.AddInstruction(il.Call(il.ConstPointer(4, br.target)));
     return true;
@@ -1085,6 +1091,27 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
     if (is_call) {
       // bltzal/bgezal/bltzall/bgezall do NOT end the basic block; never emit mid-block LLIL_JUMP!
       // MIPS hardware unconditionally writes $ra = PC + 8 even when not taken (e.g. PIC `bltzal $0, .+4`).
+      const bool never_taken_link =
+          (br.op == MipsOp::Bltzal || br.op == MipsOp::Bltzall) && br.rs == REG_ZERO;
+      if (never_taken_link) {
+        il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
+        if (!br.branch_likely) emit_delay();
+        return true;
+      }
+      if (br.target == fallthrough) {
+        il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
+        if (!br.branch_likely) {
+          emit_delay();
+        } else {
+          LowLevelILLabel taken_lbl, done_lbl;
+          il.AddInstruction(il.If(cond_expr, taken_lbl, done_lbl));
+          il.MarkLabel(taken_lbl);
+          emit_delay();
+          il.AddInstruction(il.Goto(done_lbl));
+          il.MarkLabel(done_lbl);
+        }
+        return true;
+      }
       LowLevelILLabel taken_lbl, done_lbl;
       if (br.branch_likely) {
         il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));

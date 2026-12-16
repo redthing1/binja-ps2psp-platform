@@ -269,3 +269,70 @@ TEST_CASE("PSP VFPU non-adjacent lvl.q/lvr.q and svl.q/svr.q fuse into 4 contigu
   CHECK_MSG(load_count == 4, "expected 4 fused loads (not 8 unpaired), got " << load_count);
   CHECK_MSG(store_count == 4, "expected 4 fused stores (not 8 unpaired), got " << store_count);
 }
+
+TEST_CASE("PSP VFPU hardening: vhtfm4 vt vector, mfvc prefix observation, clobbered lvl/lvr no-fuse, vscl const") {
+  auto psp = Architecture::GetByName("psp-allegrex");
+  REQUIRE(psp != nullptr);
+
+  // 1) vhtfm4.q C000, M100, C200 -> vt MUST decode as 4-lane vector (C200), not scalar (S200)!
+  //    vhtfm4.q: op=0x3C (VFPU6), ins=((word>>23)&3)=3 -> rs=0x0C, tsz=Triple (vfpu_sz_bits(3)), vt=0x08 (C200), vs=0x04 (M100), vd=0x00 (C000).
+  const uint32_t vhtfm4_word =
+      (0x3Cu << 26) | (0x0Cu << 21) | (0x08u << 16) | (0x04u << 8) | 0x00u | vfpu_sz_bits(3);
+  uint8_t wb[4] = {
+      static_cast<uint8_t>(vhtfm4_word & 0xFFu),
+      static_cast<uint8_t>((vhtfm4_word >> 8) & 0xFFu),
+      static_cast<uint8_t>((vhtfm4_word >> 16) & 0xFFu),
+      static_cast<uint8_t>((vhtfm4_word >> 24) & 0xFFu),
+  };
+  std::vector<InstructionTextToken> toks;
+  size_t len = 4;
+  REQUIRE(psp->GetInstructionText(wb, 0x08804000, len, toks));
+  std::string dis;
+  for (const auto& t : toks) dis += t.text;
+  CHECK_MSG(dis.find("vhtfm4.q") != std::string::npos && dis.find("C200") != std::string::npos,
+            "expected vhtfm4.q with 4-lane vt C200, got: " << dis);
+
+  // 2) `vpfxs ...; mfvc $v0, VFPU_PFXS; vadd.s ...` -> vpfxs MUST NOT be elided when mfvc reads VPFXS!
+  //    mfvc $v0, 0 (VFPU_PFXS): op=0x12, rs=0x03 (MFVC), rt=$v0(2), imm=0x0080 (128 + 0)
+  const uint32_t vpfxs_negx = (0x37u << 26) | (0u << 24) | (1u << 16);
+  const uint32_t mfvc_pfxs = (0x12u << 26) | (0x03u << 21) | (REG_V0 << 16) | 0x0080u;
+  const uint32_t vadd_s = (0x18u << 26) | (0x04u << 16) | (0x00u << 8) | 0x08u;  // vadd.s S200, S000, S100
+  auto bv_mfvc = make_arch_code_view(psp, 0x08804100, {vpfxs_negx, mfvc_pfxs, vadd_s, jr_ra(), 0u});
+  auto funcs_mfvc = bv_mfvc->GetAnalysisFunctionList();
+  REQUIRE(funcs_mfvc.size() == 1);
+  auto f_mfvc = funcs_mfvc[0];
+  auto il_mfvc = f_mfvc->GetLiftedIL();
+  REQUIRE(il_mfvc != nullptr);
+  bool wrote_pfxs = false;
+  for (size_t i = 0; i < il_mfvc->GetInstructionCount(); ++i) {
+    auto ins = il_mfvc->GetInstruction(i);
+    if (ins.operation == LLIL_SET_REG && ins.GetDestRegister<LLIL_SET_REG>() == vfpu_ctrl(0)) wrote_pfxs = true;
+  }
+  CHECK_MSG(wrote_pfxs, "vpfxs must NOT be elided when mfvc observes VFPU_PFXS");
+
+  // 3) Clobbered base register between lvl.q and lvr.q MUST prevent quad-pair fusion!
+  const uint32_t clobber_a0 = (0x09u << 26) | (REG_A0 << 21) | (REG_A0 << 16) | 16u;  // addiu $a0, $a0, 16
+  auto bv_nofuse = make_arch_code_view(psp, 0x08804200, {
+      lvl_q(REG_A0, 0x00, 12),
+      clobber_a0,
+      lvr_q(REG_A0, 0x00, 0),
+      jr_ra(),
+      0u,
+  });
+  auto funcs_nofuse = bv_nofuse->GetAnalysisFunctionList();
+  REQUIRE(funcs_nofuse.size() == 1);
+  auto f_nofuse = funcs_nofuse[0];
+  auto il_nofuse = f_nofuse->GetLiftedIL();
+  REQUIRE(il_nofuse != nullptr);
+  int loads_after_clobber = 0;
+  for (size_t i = 0; i < il_nofuse->GetInstructionCount(); ++i) {
+    auto ins = il_nofuse->GetInstruction(i);
+    if (ins.address == 0x08804208) {
+      ins.VisitExprs([&](const LowLevelILInstruction& e) {
+        if (e.operation == LLIL_LOAD) ++loads_after_clobber;
+        return true;
+      });
+    }
+  }
+  CHECK_MSG(loads_after_clobber > 0, "lvr.q after clobbered $a0 must NOT be fused/elided into Nop");
+}
