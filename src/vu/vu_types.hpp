@@ -52,11 +52,10 @@ constexpr uint32_t vi_reg(uint8_t vi) { return VU_REG_VI_BASE + static_cast<uint
 enum VuIntrinsic : uint32_t {
   VU_INTRIN_MIN = 1,
   VU_INTRIN_MAX,
-  VU_INTRIN_FTOI,
-  VU_INTRIN_ITOF,
   VU_INTRIN_CLIPW,
   VU_INTRIN_UPDATE_MAC,
   VU_INTRIN_UPDATE_STATUS,
+  VU_INTRIN_UPDATE_DIV_STATUS,
   VU_INTRIN_RNEXT,
   VU_INTRIN_RINIT,
   VU_INTRIN_RXOR,
@@ -67,6 +66,11 @@ enum VuIntrinsic : uint32_t {
   VU_INTRIN_EATAN,
   VU_INTRIN_EEXP,
 };
+
+constexpr uint64_t vu_mem_mask(uint64_t addr) {
+  // VU0 micro/data memory (0x11000000..0x11007FFF) is 4 KiB (0x0FFF); VU1 / overlays are 16 KiB (0x3FFF).
+  return (addr >= 0x11000000ull && addr < 0x11008000ull) ? 0x0FFFull : 0x3FFFull;
+}
 
 // ---------------------------------------------------------------------------
 // Upper (FMAC) opcodes

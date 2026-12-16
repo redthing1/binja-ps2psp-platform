@@ -15,10 +15,10 @@ constexpr int32_t sext11(uint32_t v) {
 }
 
 constexpr uint64_t vu_branch_target(uint64_t addr, int32_t simm11) {
-  // VU1 micro memory is 16 KiB (0x4000 bytes). Preserve any high base bits for relocatable tests.
-  const uint64_t base = addr & ~0x3FFFull;
-  const int64_t off = static_cast<int64_t>(addr & 0x3FFFull) + 8 + static_cast<int64_t>(simm11) * 8;
-  return base | (static_cast<uint64_t>(off) & 0x3FFFull);
+  const uint64_t mask = vu_mem_mask(addr);
+  const uint64_t base = addr & ~mask;
+  const int64_t off = static_cast<int64_t>(addr & mask) + 8 + static_cast<int64_t>(simm11) * 8;
+  return base | (static_cast<uint64_t>(off) & mask);
 }
 
 bool decode_upper(uint32_t w, VuUpperInsn& out) {
@@ -225,7 +225,11 @@ bool decode_lower(uint32_t w, uint64_t addr, bool i_bit, VuLowerInsn& out) {
       return true;
     case 0x25:
       out.op = VuLowerOp::Jalr;
-      out.branch_kind = VuBranchKind::IndirectCall;
+      if ((out.it & 15u) == 0) {
+        out.branch_kind = ((out.is & 15u) == 15u) ? VuBranchKind::Return : VuBranchKind::IndirectJump;
+      } else {
+        out.branch_kind = VuBranchKind::IndirectCall;
+      }
       return true;
     case 0x28:
       out.op = VuLowerOp::Ibeq;

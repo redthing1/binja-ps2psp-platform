@@ -101,8 +101,7 @@ TEST_CASE("ps2-vu ADDi[I] | LOI reads OLD I before committing new I") {
   auto lifted = funcs[0]->GetLiftedIL();
   REQUIRE(lifted != nullptr);
 
-  // Verify the temp evaluation reading VU_REG_I occurs BEFORE SetRegister(VU_REG_I, 3.0f),
-  // AND vf01.x is written from the temp computed with old I.
+  // Verify ADDi reads OLD VU_REG_I (directly into vf01.x or staged) BEFORE LOI writes VU_REG_I = 3.0f.
   int read_i_idx = -1;
   int write_vf1_idx = -1;
   int write_i_idx = -1;
@@ -111,14 +110,15 @@ TEST_CASE("ps2-vu ADDi[I] | LOI reads OLD I before committing new I") {
     auto ins = lifted->GetInstruction(i);
     if (ins.operation == LLIL_SET_REG) {
       const uint32_t dst = ins.GetDestRegister<LLIL_SET_REG>();
-      if (LLIL_REG_IS_TEMP(dst) && read_i_idx < 0) {
+      if (read_i_idx < 0) {
         ins.VisitExprs([&](const LowLevelILInstruction& e) {
           if (e.operation == LLIL_REG && e.GetSourceRegister<LLIL_REG>() == VU_REG_I) {
             read_i_idx = static_cast<int>(i);
           }
           return true;
         });
-      } else if (dst == vf_reg(1, 0)) {
+      }
+      if (dst == vf_reg(1, 0)) {
         write_vf1_idx = static_cast<int>(i);
       } else if (dst == VU_REG_I) {
         write_i_idx = static_cast<int>(i);
@@ -127,9 +127,9 @@ TEST_CASE("ps2-vu ADDi[I] | LOI reads OLD I before committing new I") {
       ret_idx = static_cast<int>(i);
     }
   }
-  CHECK_MSG(read_i_idx >= 0, "expected ADDi to read old I into temp");
-  CHECK_MSG(write_vf1_idx > read_i_idx, "expected vf01.x write after reading old I");
-  CHECK_MSG(write_i_idx > read_i_idx, "expected LOI write to I after reading old I");
+  CHECK_MSG(read_i_idx >= 0, "expected ADDi to read old I");
+  CHECK_MSG(write_vf1_idx >= read_i_idx, "expected vf01.x write at or after reading old I");
+  CHECK_MSG(write_i_idx > read_i_idx, "expected LOI write to I strictly after reading old I");
   CHECK_MSG(ret_idx > write_i_idx, "expected E-bit delay return");
 }
 

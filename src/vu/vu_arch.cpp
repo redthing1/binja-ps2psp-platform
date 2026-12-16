@@ -30,11 +30,13 @@ bool is_status_op(VuLowerOp op) {
 void scan_block_for_vu_context(uint64_t start, const uint8_t* bytes, size_t len, VuFnCtx& ctx) {
   uint8_t prev_vi_backup = 0;
   uint64_t prev_addr = 0;
+  bool next_is_branch_delay = false;
   for (size_t off = 0; off + 8 <= len; off += 8) {
     const uint64_t addr = start + off;
     VuPacket pkt;
     if (!decode_vu_packet(read_u32_le(bytes + off), read_u32_le(bytes + off + 4), addr, pkt)) {
       prev_vi_backup = 0;
+      next_is_branch_delay = false;
       continue;
     }
     if (is_mac_read(pkt.lower.op)) ctx.uses_mac_flags = true;
@@ -42,13 +44,24 @@ void scan_block_for_vu_context(uint64_t start, const uint8_t* bytes, size_t len,
 
     // VI_BACKUP 1-cycle hazard: if previous packet wrote viK via a VI_BACKUP op and this packet is a
     // conditional branch testing viK, hardware reads viK's pre-cycle-(T-1) value!
-    if (prev_vi_backup != 0 && addr == prev_addr + 8 && vu_lower_branch_reads_vi(pkt.lower, prev_vi_backup)) {
+    if (!next_is_branch_delay && prev_vi_backup != 0 && addr == prev_addr + 8 &&
+        vu_lower_branch_reads_vi(pkt.lower, prev_vi_backup)) {
       ctx.vi_backup_save[prev_addr] = prev_vi_backup;
       ctx.vi_backup_use[addr] = prev_vi_backup;
     }
 
-    prev_vi_backup = pkt.upper.i_bit ? 0 : vu_lower_vi_backup_reg(pkt.lower);
-    prev_addr = addr;
+    if (next_is_branch_delay) {
+      // After a Call/IndirectCall delay slot, control transfers to the callee and returns later —
+      // never carry a VI_BACKUP hazard from a branch/call delay slot into the packet after the call!
+      prev_vi_backup = 0;
+      next_is_branch_delay = false;
+    } else if (pkt.has_delay_slot) {
+      prev_vi_backup = 0;
+      next_is_branch_delay = true;
+    } else {
+      prev_vi_backup = pkt.upper.i_bit ? 0 : vu_lower_vi_backup_reg(pkt.lower);
+      prev_addr = addr;
+    }
   }
 }
 
@@ -140,11 +153,10 @@ std::string VuArchitecture::GetIntrinsicName(uint32_t intrinsic) {
   switch (intrinsic) {
     case VU_INTRIN_MIN: return "__vu_min";
     case VU_INTRIN_MAX: return "__vu_max";
-    case VU_INTRIN_FTOI: return "__vu_ftoi";
-    case VU_INTRIN_ITOF: return "__vu_itof";
     case VU_INTRIN_CLIPW: return "__vu_clipw";
     case VU_INTRIN_UPDATE_MAC: return "__vu_mac_flags";
     case VU_INTRIN_UPDATE_STATUS: return "__vu_status_flags";
+    case VU_INTRIN_UPDATE_DIV_STATUS: return "__vu_div_status_flags";
     case VU_INTRIN_RNEXT: return "__vu_rnext";
     case VU_INTRIN_RINIT: return "__vu_rinit";
     case VU_INTRIN_RXOR: return "__vu_rxor";
@@ -179,6 +191,8 @@ std::vector<NameAndType> VuArchitecture::GetIntrinsicInputs(uint32_t intrinsic) 
       return {{"mask", u32}, {"x", f32}, {"y", f32}, {"z", f32}, {"w", f32}};
     case VU_INTRIN_UPDATE_STATUS:
       return {{"status", u16}, {"mac", u16}};
+    case VU_INTRIN_UPDATE_DIV_STATUS:
+      return {{"status", u16}, {"q", f32}};
     case VU_INTRIN_RNEXT:
     case VU_INTRIN_RINIT:
       return {{"r", f32}};
@@ -213,6 +227,7 @@ std::vector<Confidence<Ref<Type>>> VuArchitecture::GetIntrinsicOutputs(uint32_t 
       return {u32};
     case VU_INTRIN_UPDATE_MAC:
     case VU_INTRIN_UPDATE_STATUS:
+    case VU_INTRIN_UPDATE_DIV_STATUS:
       return {u16};
     default:
       return {};
@@ -241,10 +256,13 @@ bool VuArchitecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, size
     case VuBranchKind::IndirectCall:
       // Indirect call falls through after delay slot (addr + 16), same as MIPS jalr.
       break;
-    case VuBranchKind::Conditional:
+    case VuBranchKind::Conditional: {
+      const uint64_t mask = vu_mem_mask(addr);
+      const uint64_t ft = (addr & ~mask) | ((addr + 16) & mask);
       result.AddBranch(TrueBranch, pkt.effective_target);
-      result.AddBranch(FalseBranch, addr + 16);
+      result.AddBranch(FalseBranch, ft);
       break;
+    }
     case VuBranchKind::None:
       break;
   }
