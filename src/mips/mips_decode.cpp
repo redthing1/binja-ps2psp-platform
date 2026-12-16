@@ -50,7 +50,11 @@ bool decode_special(MipsProfile profile, uint32_t word, MipsInsn& out) {
     case 0x09:
       out.op = MipsOp::Jalr;
       out.has_delay_slot = true;
-      out.branch_kind = BranchKind::IndirectCall;
+      if (rd == REG_ZERO) {
+        out.branch_kind = (rs == REG_RA) ? BranchKind::Return : BranchKind::IndirectJump;
+      } else {
+        out.branch_kind = BranchKind::IndirectCall;
+      }
       return true;
     case 0x0A:
       if (profile == MipsProfile::R3000A) return false;
@@ -324,10 +328,10 @@ bool decode_cop0(MipsProfile profile, uint32_t word, uint64_t addr, MipsInsn& ou
   if (rs & 0x10u) {
     // CO=1 COP0 functions
     switch (fn) {
-      case 0x01: out.op = MipsOp::Tlbr; return profile != MipsProfile::Allegrex;
-      case 0x02: out.op = MipsOp::Tlbwi; return profile != MipsProfile::Allegrex;
-      case 0x06: out.op = MipsOp::Tlbwr; return profile != MipsProfile::Allegrex;
-      case 0x08: out.op = MipsOp::Tlbp; return profile != MipsProfile::Allegrex;
+      case 0x01: out.op = MipsOp::Tlbr; return true;
+      case 0x02: out.op = MipsOp::Tlbwi; return true;
+      case 0x06: out.op = MipsOp::Tlbwr; return true;
+      case 0x08: out.op = MipsOp::Tlbp; return true;
       case 0x10: out.op = MipsOp::Rfe; return profile == MipsProfile::R3000A;
       case 0x18: out.op = MipsOp::Eret; return profile != MipsProfile::R3000A;
       case 0x19: out.op = MipsOp::Iack; return profile == MipsProfile::Allegrex;
@@ -342,8 +346,12 @@ bool decode_cop0(MipsProfile profile, uint32_t word, uint64_t addr, MipsInsn& ou
   switch (rs) {
     case 0x00:
       if (profile == MipsProfile::R5900 && (rd == 24 || rd == 25)) {
+        if ((word & 0x7F8u) != 0) return false;
+        const uint8_t s = static_cast<uint8_t>(word & 0x7u);
+        if (rd == 24 && s == 1) return false;
+        if (rd == 25 && s != 0 && s != 1 && s != 3) return false;
         out.op = MipsOp::Mfdr;
-        out.sel = word & 0x7u;
+        out.sel = s;
         return true;
       }
       out.op = MipsOp::Mfc0;
@@ -354,8 +362,12 @@ bool decode_cop0(MipsProfile profile, uint32_t word, uint64_t addr, MipsInsn& ou
       return true;
     case 0x04:
       if (profile == MipsProfile::R5900 && (rd == 24 || rd == 25)) {
+        if ((word & 0x7F8u) != 0) return false;
+        const uint8_t s = static_cast<uint8_t>(word & 0x7u);
+        if (rd == 24 && s == 1) return false;
+        if (rd == 25 && s != 0 && s != 1 && s != 3) return false;
         out.op = MipsOp::Mtdr;
-        out.sel = word & 0x7u;
+        out.sel = s;
         return true;
       }
       out.op = MipsOp::Mtc0;
@@ -365,15 +377,23 @@ bool decode_cop0(MipsProfile profile, uint32_t word, uint64_t addr, MipsInsn& ou
       out.op = MipsOp::Ctc0;
       return true;
     case 0x08:
-      if (profile != MipsProfile::R5900) return false;
+      if (profile == MipsProfile::Allegrex) return false;
       out.has_delay_slot = true;
       out.branch_kind = BranchKind::Conditional;
       out.target = branch_target(addr, out.simm);
       switch (rt) {
         case 0: out.op = MipsOp::Bc0f; return true;
         case 1: out.op = MipsOp::Bc0t; return true;
-        case 2: out.op = MipsOp::Bc0fl; out.branch_likely = true; return true;
-        case 3: out.op = MipsOp::Bc0tl; out.branch_likely = true; return true;
+        case 2:
+          if (!has_branch_likely(profile)) return false;
+          out.op = MipsOp::Bc0fl;
+          out.branch_likely = true;
+          return true;
+        case 3:
+          if (!has_branch_likely(profile)) return false;
+          out.op = MipsOp::Bc0tl;
+          out.branch_likely = true;
+          return true;
         default: return false;
       }
     case 0x0A:
@@ -479,6 +499,11 @@ bool decode_allegrex_special2(uint32_t word, MipsInsn& out) {
       return true;
     case 0x26:
       out.op = MipsOp::Mtic;
+      return true;
+    case 0x3F:
+      out.op = MipsOp::Break;
+      out.uimm = (word >> 6) & 0xFFFFFu;
+      out.branch_kind = BranchKind::Trap;
       return true;
     default:
       return false;

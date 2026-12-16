@@ -167,12 +167,13 @@ std::string vfpu_mtx_name(uint8_t reg7, VfpuSize sz) {
   return buf;
 }
 
-const char* vfpu_ctrl_name(uint8_t ctrl) {
+std::string vfpu_ctrl_name(uint8_t ctrl) {
   static constexpr const char* kCtrl[16] = {
       "SPFX", "TPFX", "DPFX", "CC",   "INF4", "RSV5", "RSV6", "REV",
       "RCX0", "RCX1", "RCX2", "RCX3", "RCX4", "RCX5", "RCX6", "RCX7",
   };
-  return kCtrl[ctrl & 15u];
+  if (ctrl < 16) return kCtrl[ctrl];
+  return "CTRL" + std::to_string(ctrl);
 }
 
 const char* vfpu_size_suffix(VfpuSize sz) {
@@ -271,7 +272,7 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
           out.prefix_behavior = VfpuPrefixBehavior::Preserves;
           if (vr >= 128) {
             out.op = VfpuOp::Mfvc;
-            out.ctrl = static_cast<uint8_t>((vr - 128) & 0x0Fu);
+            out.ctrl = static_cast<uint8_t>(vr - 128);
           } else {
             out.op = VfpuOp::Mfv;
             out.vs = vr;
@@ -283,7 +284,7 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
           out.gpr = rt;
           if (vr >= 128) {
             out.op = VfpuOp::Mtvc;
-            out.ctrl = static_cast<uint8_t>((vr - 128) & 0x0Fu);
+            out.ctrl = static_cast<uint8_t>(vr - 128);
             out.prefix_behavior = (out.ctrl <= 2) ? VfpuPrefixBehavior::WritesCtrlReg : VfpuPrefixBehavior::Preserves;
           } else {
             out.op = VfpuOp::Mtv;
@@ -448,13 +449,13 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
             case 0x10:
               out.op = VfpuOp::Vmfvc;
               out.size = VfpuSize::S;
-              out.ctrl = static_cast<uint8_t>(((word >> 8) & 0x7Fu) & 0x0Fu);
+              out.ctrl = static_cast<uint8_t>((word >> 8) & 0x7Fu);
               out.prefix_behavior = VfpuPrefixBehavior::Preserves;
               return true;
             case 0x11:
               out.op = VfpuOp::Vmtvc;
               out.size = VfpuSize::S;
-              out.ctrl = static_cast<uint8_t>((word & 0x7Fu) & 0x0Fu);
+              out.ctrl = static_cast<uint8_t>(word & 0x7Fu);
               out.prefix_behavior =
                   (out.ctrl <= 2) ? VfpuPrefixBehavior::WritesCtrlReg : VfpuPrefixBehavior::Preserves;
               return true;
@@ -502,7 +503,7 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
           return true;
         case 4: case 5:
           out.op = VfpuOp::Vpfxd;
-          out.uimm = word & 0xFFFFFu;
+          out.uimm = word & 0xFFFu;
           out.prefix_behavior = VfpuPrefixBehavior::SetsDpfx;
           return true;
         case 6:
@@ -932,7 +933,7 @@ void format_allegrex_vfpu(const MipsInsn& insn, uint64_t addr, const MipsFnCtx* 
       emit_sep(t);
       emit_mreg(v.vs, v.size);
       emit_sep(t);
-      emit_vreg(v.vt, v.op == VfpuOp::Vhtfm ? static_cast<VfpuSize>(static_cast<uint8_t>(v.size) - 1) : v.size);
+      emit_vreg(v.vt, v.size);
       emit_d_note();
       break;
     }

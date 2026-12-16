@@ -1,6 +1,9 @@
+#include <algorithm>
+#include <array>
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "mips/vfpu_types.hpp"
 
@@ -30,7 +33,15 @@ bool merge_prefix_state(VfpuPrefixState& dst, const VfpuPrefixState& src) {
   return !(dst == before);
 }
 
-// Track whether a scalar MIPS instruction writes a specific GPR (for safe lvl.q/lvr.q window fusion).
+VfpuPrefixState unknown_prefix_state() {
+  VfpuPrefixState st;
+  st.spfx_known = false;
+  st.tpfx_known = false;
+  st.dpfx_known = false;
+  return st;
+}
+
+// Exact whitelist of Allegrex instructions writing a GPR (no catch-all default!).
 bool insn_writes_gpr(const MipsInsn& insn, uint8_t gpr) {
   if (gpr == REG_ZERO) return false;
   if (insn.op == MipsOp::VfpuOp) {
@@ -41,17 +52,6 @@ bool insn_writes_gpr(const MipsInsn& insn, uint8_t gpr) {
     return false;
   }
   switch (insn.op) {
-    case MipsOp::Nop:
-    case MipsOp::Sb: case MipsOp::Sh: case MipsOp::Sw: case MipsOp::Swl: case MipsOp::Swr:
-    case MipsOp::Swc1: case MipsOp::Cache: case MipsOp::Pref: case MipsOp::Sync: case MipsOp::Synci:
-    case MipsOp::Mthi: case MipsOp::Mtlo: case MipsOp::Mult: case MipsOp::Multu: case MipsOp::Div: case MipsOp::Divu:
-    case MipsOp::Madd: case MipsOp::Maddu: case MipsOp::Msub: case MipsOp::Msubu:
-    case MipsOp::Mtc0: case MipsOp::Ctc0: case MipsOp::Mtc1: case MipsOp::Ctc1: case MipsOp::Mtic:
-    case MipsOp::Beq: case MipsOp::Bne: case MipsOp::Blez: case MipsOp::Bgtz: case MipsOp::Bltz: case MipsOp::Bgez:
-    case MipsOp::Beql: case MipsOp::Bnel: case MipsOp::Blezl: case MipsOp::Bgtzl: case MipsOp::Bltzl: case MipsOp::Bgezl:
-    case MipsOp::Bc1f: case MipsOp::Bc1t: case MipsOp::Bc1fl: case MipsOp::Bc1tl:
-    case MipsOp::J: case MipsOp::Jr: case MipsOp::Syscall: case MipsOp::Break:
-      return false;
     case MipsOp::Jal: case MipsOp::Bltzal: case MipsOp::Bgezal: case MipsOp::Bltzall: case MipsOp::Bgezall:
       return gpr == REG_RA;
     case MipsOp::Sll: case MipsOp::Srl: case MipsOp::Sra: case MipsOp::Sllv: case MipsOp::Srlv: case MipsOp::Srav:
@@ -61,11 +61,59 @@ bool insn_writes_gpr(const MipsInsn& insn, uint8_t gpr) {
     case MipsOp::And: case MipsOp::Or: case MipsOp::Xor: case MipsOp::Nor:
     case MipsOp::Slt: case MipsOp::Sltu: case MipsOp::Max: case MipsOp::Min:
     case MipsOp::Wsbh: case MipsOp::Wsbw: case MipsOp::Seb: case MipsOp::Seh: case MipsOp::Bitrev:
+    case MipsOp::Rdpgpr:
       return insn.rd == gpr;
-    default:
-      // I-type ALU, loads, mfc0/mfc1, ext/ins write rt
+    case MipsOp::Addi: case MipsOp::Addiu: case MipsOp::Slti: case MipsOp::Sltiu:
+    case MipsOp::Andi: case MipsOp::Ori: case MipsOp::Xori: case MipsOp::Lui:
+    case MipsOp::Lb: case MipsOp::Lbu: case MipsOp::Lh: case MipsOp::Lhu:
+    case MipsOp::Lw: case MipsOp::Lwl: case MipsOp::Lwr: case MipsOp::Ll: case MipsOp::Sc:
+    case MipsOp::Mfc0: case MipsOp::Cfc0: case MipsOp::Mfc1: case MipsOp::Cfc1:
+    case MipsOp::Mfic: case MipsOp::Ext: case MipsOp::Ins: case MipsOp::Rdhwr:
+    case MipsOp::Ei: case MipsOp::Di:
       return insn.rt == gpr;
+    default:
+      return false;
   }
+}
+
+bool insn_is_mem_store(const MipsInsn& mi, bool is_v, const VfpuDecoded& vi) {
+  if (is_v) {
+    return vi.op == VfpuOp::SvS || vi.op == VfpuOp::SvQ || vi.op == VfpuOp::SvlQ || vi.op == VfpuOp::SvrQ;
+  }
+  switch (mi.op) {
+    case MipsOp::Sb: case MipsOp::Sh: case MipsOp::Sw: case MipsOp::Swl: case MipsOp::Swr:
+    case MipsOp::Sc: case MipsOp::Swc1: case MipsOp::Cache: case MipsOp::Sync: case MipsOp::Synci:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool insn_is_mem_load(const MipsInsn& mi, bool is_v, const VfpuDecoded& vi) {
+  if (is_v) {
+    return vi.op == VfpuOp::LvS || vi.op == VfpuOp::LvQ || vi.op == VfpuOp::LvlQ || vi.op == VfpuOp::LvrQ;
+  }
+  switch (mi.op) {
+    case MipsOp::Lb: case MipsOp::Lbu: case MipsOp::Lh: case MipsOp::Lhu:
+    case MipsOp::Lw: case MipsOp::Lwl: case MipsOp::Lwr: case MipsOp::Ll:
+    case MipsOp::Lwc1: case MipsOp::Sync: case MipsOp::Synci:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool vfpu_regs_overlap(uint8_t reg_a, VfpuSize sz_a, uint8_t reg_b, VfpuSize sz_b) {
+  const auto ra = vfpu_vec_regs(reg_a, sz_a);
+  const auto rb = vfpu_vec_regs(reg_b, sz_b);
+  const uint8_t na = static_cast<uint8_t>(sz_a);
+  const uint8_t nb = static_cast<uint8_t>(sz_b);
+  for (uint8_t i = 0; i < na; ++i) {
+    for (uint8_t j = 0; j < nb; ++j) {
+      if (ra[i] == rb[j]) return true;
+    }
+  }
+  return false;
 }
 
 void detect_vfpu_quad_pairs_in_block(uint64_t start, const uint8_t* bytes, size_t len, MipsFnCtx& ctx) {
@@ -83,6 +131,11 @@ void detect_vfpu_quad_pairs_in_block(uint64_t start, const uint8_t* bytes, size_
   }
 
   for (size_t i = 0; i < count; ++i) {
+    // Never pair starting at a branch or its delay slot!
+    if (mins[i].has_delay_slot) {
+      ++i;
+      continue;
+    }
     if (!is_vfpu[i]) continue;
     const uint64_t a1 = start + i * 4;
     if (ctx.fused_skip.count(a1) || ctx.fused_pairs.count(a1)) continue;
@@ -97,6 +150,8 @@ void detect_vfpu_quad_pairs_in_block(uint64_t start, const uint8_t* bytes, size_
     const size_t limit = std::min(count, i + 9);
     for (size_t j = i + 1; j < limit; ++j) {
       const uint64_t a2 = start + j * 4;
+      if (mins[j].has_delay_slot || mins[j].branch_kind != BranchKind::None) break;
+
       if (is_vfpu[j] && vins[j].op == want && vins[j].gpr == vins[i].gpr && vins[j].vt == vins[i].vt &&
           !ctx.fused_skip.count(a2) && !ctx.fused_pairs.count(a2)) {
         const int32_t left_off = (op1 == VfpuOp::LvlQ || op1 == VfpuOp::SvlQ) ? vins[i].simm : vins[j].simm;
@@ -113,29 +168,276 @@ void detect_vfpu_quad_pairs_in_block(uint64_t start, const uint8_t* bytes, size_
           break;
         }
       }
-      // Abort pairing if an intervening instruction clobbers base GPR or overlaps with VFPU ops/branches.
+
+      // Abort pairing on base GPR clobber, memory aliasing, or overlapping VFPU register use.
       if (insn_writes_gpr(mins[j], vins[i].gpr)) break;
-      if (mins[j].branch_kind != BranchKind::None) break;
-      if (is_vfpu[j] && vins[j].op != VfpuOp::Vpfxs && vins[j].op != VfpuOp::Vpfxt && vins[j].op != VfpuOp::Vpfxd &&
-          vins[j].op != VfpuOp::LvlQ && vins[j].op != VfpuOp::LvrQ && vins[j].op != VfpuOp::SvlQ &&
-          vins[j].op != VfpuOp::SvrQ && vins[j].op != VfpuOp::LvQ && vins[j].op != VfpuOp::SvQ &&
-          vins[j].op != VfpuOp::LvS && vins[j].op != VfpuOp::SvS) {
+      if (is_load) {
+        if (insn_is_mem_store(mins[j], is_vfpu[j], vins[j])) break;
+      } else {
+        if (insn_is_mem_load(mins[j], is_vfpu[j], vins[j]) || insn_is_mem_store(mins[j], is_vfpu[j], vins[j])) break;
+      }
+      if (is_vfpu[j]) {
+        const VfpuOp opj = vins[j].op;
+        if (opj == VfpuOp::Vpfxs || opj == VfpuOp::Vpfxt || opj == VfpuOp::Vpfxd || opj == VfpuOp::Vnop) {
+          continue;
+        }
+        if (opj == VfpuOp::LvlQ || opj == VfpuOp::LvrQ || opj == VfpuOp::SvlQ || opj == VfpuOp::SvrQ ||
+            opj == VfpuOp::LvQ || opj == VfpuOp::SvQ || opj == VfpuOp::LvS || opj == VfpuOp::SvS) {
+          if (vfpu_regs_overlap(vins[i].vt, VfpuSize::Q, vins[j].vt, vins[j].size)) break;
+          continue;
+        }
         break;
       }
     }
   }
 }
 
+struct EdgeInfo {
+  uint64_t target = 0;
+  BNBranchType type = UnconditionalBranch;
+};
+
 struct BlockWords {
   uint64_t start = 0;
   std::vector<uint32_t> words;
-  std::vector<uint64_t> succs;
-  bool has_call_or_exit = false;
+  std::vector<EdgeInfo> edges;
+  bool has_unresolved_exit = false;
 };
+
+struct BlockOutStates {
+  VfpuPrefixState taken;
+  VfpuPrefixState fallthrough;
+  bool operator==(const BlockOutStates& o) const { return taken == o.taken && fallthrough == o.fallthrough; }
+};
+
+using DefSets = std::array<std::unordered_set<uint64_t>, 3>;
+
+struct BlockOutDefs {
+  DefSets taken;
+  DefSets fallthrough;
+  bool operator==(const BlockOutDefs& o) const { return taken == o.taken && fallthrough == o.fallthrough; }
+};
+
+bool union_def_sets(DefSets& dst, const DefSets& src) {
+  bool changed = false;
+  for (size_t k = 0; k < 3; ++k) {
+    for (uint64_t a : src[k]) {
+      if (dst[k].insert(a).second) changed = true;
+    }
+  }
+  return changed;
+}
+
+void apply_single_vfpu_state(uint32_t w, uint64_t addr, VfpuPrefixState& st) {
+  VfpuDecoded v;
+  if (!decode_vfpu_detailed(w, addr, v)) return;
+  switch (v.prefix_behavior) {
+    case VfpuPrefixBehavior::Preserves:
+      break;
+    case VfpuPrefixBehavior::SetsSpfx:
+      st.spfx_known = true;
+      st.spfx = v.uimm;
+      break;
+    case VfpuPrefixBehavior::SetsTpfx:
+      st.tpfx_known = true;
+      st.tpfx = v.uimm;
+      break;
+    case VfpuPrefixBehavior::SetsDpfx:
+      st.dpfx_known = true;
+      st.dpfx = v.uimm;
+      break;
+    case VfpuPrefixBehavior::WritesCtrlReg:
+      if (v.ctrl == 0) st.spfx_known = false;
+      else if (v.ctrl == 1) st.tpfx_known = false;
+      else if (v.ctrl == 2) st.dpfx_known = false;
+      break;
+    case VfpuPrefixBehavior::Consumes:
+      st = VfpuPrefixState{};
+      break;
+  }
+}
+
+void apply_single_vfpu_defs(uint32_t w, uint64_t addr, VfpuPrefixState& st, DefSets& defs,
+                            std::unordered_set<uint64_t>* all_defs, std::unordered_set<uint64_t>* non_elidable,
+                            MipsFnCtx* record_ctx) {
+  VfpuDecoded v;
+  if (!decode_vfpu_detailed(w, addr, v)) return;
+  if ((v.op == VfpuOp::Mfvc || v.op == VfpuOp::Vmfvc) && v.ctrl <= 2) {
+    if (non_elidable) {
+      for (uint64_t d : defs[v.ctrl]) non_elidable->insert(d);
+    }
+  }
+  switch (v.prefix_behavior) {
+    case VfpuPrefixBehavior::Preserves:
+      break;
+    case VfpuPrefixBehavior::SetsSpfx:
+      st.spfx_known = true;
+      st.spfx = v.uimm;
+      defs[0].clear();
+      defs[0].insert(addr);
+      if (all_defs) all_defs->insert(addr);
+      break;
+    case VfpuPrefixBehavior::SetsTpfx:
+      st.tpfx_known = true;
+      st.tpfx = v.uimm;
+      defs[1].clear();
+      defs[1].insert(addr);
+      if (all_defs) all_defs->insert(addr);
+      break;
+    case VfpuPrefixBehavior::SetsDpfx:
+      st.dpfx_known = true;
+      st.dpfx = v.uimm;
+      defs[2].clear();
+      defs[2].insert(addr);
+      if (all_defs) all_defs->insert(addr);
+      break;
+    case VfpuPrefixBehavior::WritesCtrlReg:
+      if (v.ctrl == 0) { st.spfx_known = false; defs[0].clear(); }
+      else if (v.ctrl == 1) { st.tpfx_known = false; defs[1].clear(); }
+      else if (v.ctrl == 2) { st.dpfx_known = false; defs[2].clear(); }
+      break;
+    case VfpuPrefixBehavior::Consumes:
+      if (record_ctx && !st.is_default()) {
+        record_ctx->vfpu_prefixes[addr] = st;
+      }
+      if (non_elidable) {
+        if (!st.spfx_known) for (uint64_t d : defs[0]) non_elidable->insert(d);
+        if (!st.tpfx_known) for (uint64_t d : defs[1]) non_elidable->insert(d);
+        if (!st.dpfx_known) for (uint64_t d : defs[2]) non_elidable->insert(d);
+      }
+      st = VfpuPrefixState{};
+      defs[0].clear();
+      defs[1].clear();
+      defs[2].clear();
+      break;
+  }
+}
+
+BlockOutStates simulate_block_states(const BlockWords& bw, const VfpuPrefixState& entry_st) {
+  VfpuPrefixState st = entry_st;
+  BlockOutStates out{st, st};
+  bool split_likely = false;
+
+  for (size_t i = 0; i < bw.words.size(); ++i) {
+    const uint64_t addr = bw.start + i * 4;
+    const uint32_t w = bw.words[i];
+    MipsInsn mi;
+    if (decode_mips(MipsProfile::Allegrex, w, addr, mi) && mi.has_delay_slot) {
+      if (mi.branch_kind == BranchKind::Call || mi.branch_kind == BranchKind::IndirectCall) {
+        if (i + 1 < bw.words.size()) {
+          apply_single_vfpu_state(bw.words[i + 1], addr + 4, st);
+          ++i;
+        }
+        // Callee returns with clean default prefixes per PSP ABI.
+        st = VfpuPrefixState{};
+        continue;
+      }
+      if (mi.branch_kind == BranchKind::ConditionalCall) {
+        VfpuPrefixState before_delay = st;
+        if (i + 1 < bw.words.size()) {
+          apply_single_vfpu_state(bw.words[i + 1], addr + 4, st);
+          ++i;
+        }
+        VfpuPrefixState not_taken = mi.branch_likely ? before_delay : st;
+        VfpuPrefixState taken = VfpuPrefixState{};
+        st = taken;
+        merge_prefix_state(st, not_taken);
+        continue;
+      }
+      if (mi.branch_likely && mi.branch_kind == BranchKind::Conditional && i + 1 < bw.words.size()) {
+        // Fallthrough nullifies the delay slot; taken executes it!
+        out.fallthrough = st;
+        apply_single_vfpu_state(bw.words[i + 1], addr + 4, st);
+        out.taken = st;
+        split_likely = true;
+        ++i;
+        continue;
+      }
+      // Non-likely conditional/unconditional branch: delay slot executes on both paths on next iteration.
+      continue;
+    }
+    apply_single_vfpu_state(w, addr, st);
+  }
+
+  if (!split_likely) {
+    out.taken = st;
+    out.fallthrough = st;
+  }
+  return out;
+}
+
+BlockOutDefs simulate_block_defs(const BlockWords& bw, const VfpuPrefixState& entry_st, const DefSets& entry_defs,
+                                 std::unordered_set<uint64_t>* all_defs, std::unordered_set<uint64_t>* non_elidable,
+                                 MipsFnCtx* record_ctx) {
+  VfpuPrefixState st = entry_st;
+  DefSets defs = entry_defs;
+  BlockOutDefs out{defs, defs};
+  bool split_likely = false;
+
+  auto mark_all_non_elidable = [&](const DefSets& ds) {
+    if (!non_elidable) return;
+    for (size_t k = 0; k < 3; ++k) {
+      for (uint64_t d : ds[k]) non_elidable->insert(d);
+    }
+  };
+
+  for (size_t i = 0; i < bw.words.size(); ++i) {
+    const uint64_t addr = bw.start + i * 4;
+    const uint32_t w = bw.words[i];
+    MipsInsn mi;
+    if (decode_mips(MipsProfile::Allegrex, w, addr, mi) && mi.has_delay_slot) {
+      if (mi.branch_kind == BranchKind::Call || mi.branch_kind == BranchKind::IndirectCall) {
+        if (i + 1 < bw.words.size()) {
+          apply_single_vfpu_defs(bw.words[i + 1], addr + 4, st, defs, all_defs, non_elidable, record_ctx);
+          ++i;
+        }
+        // Any prefix still live entering a call cannot be elided!
+        mark_all_non_elidable(defs);
+        st = VfpuPrefixState{};
+        defs[0].clear();
+        defs[1].clear();
+        defs[2].clear();
+        continue;
+      }
+      if (mi.branch_kind == BranchKind::ConditionalCall) {
+        VfpuPrefixState before_st = st;
+        DefSets before_defs = defs;
+        if (i + 1 < bw.words.size()) {
+          apply_single_vfpu_defs(bw.words[i + 1], addr + 4, st, defs, all_defs, non_elidable, record_ctx);
+          ++i;
+        }
+        mark_all_non_elidable(defs);
+        VfpuPrefixState not_taken_st = mi.branch_likely ? before_st : st;
+        DefSets not_taken_defs = mi.branch_likely ? before_defs : defs;
+        st = VfpuPrefixState{};
+        merge_prefix_state(st, not_taken_st);
+        defs = not_taken_defs;
+        continue;
+      }
+      if (mi.branch_likely && mi.branch_kind == BranchKind::Conditional && i + 1 < bw.words.size()) {
+        out.fallthrough = defs;
+        apply_single_vfpu_defs(bw.words[i + 1], addr + 4, st, defs, all_defs, non_elidable, record_ctx);
+        out.taken = defs;
+        split_likely = true;
+        ++i;
+        continue;
+      }
+      continue;
+    }
+    apply_single_vfpu_defs(w, addr, st, defs, all_defs, non_elidable, record_ctx);
+  }
+
+  if (!split_likely) {
+    out.taken = defs;
+    out.fallthrough = defs;
+  }
+  return out;
+}
 
 }  // namespace
 
-void analyze_vfpu_prefixes(BinaryView* view, const std::vector<Ref<BasicBlock>>& blocks, MipsFnCtx& fn_ctx) {
+void analyze_vfpu_prefixes(BinaryView* view, const std::vector<Ref<BasicBlock>>& blocks, uint64_t entry_addr,
+                           MipsFnCtx& fn_ctx) {
   if (!view || blocks.empty()) return;
 
   std::unordered_map<uint64_t, BlockWords> bmap;
@@ -161,14 +463,14 @@ void analyze_vfpu_prefixes(BinaryView* view, const std::vector<Ref<BasicBlock>>&
       bw.words[i] = read_u32_le(raw + i * 4);
     }
     const auto edges = blk->GetOutgoingEdges();
-    if (edges.empty()) {
-      bw.has_call_or_exit = true;
+    if (edges.empty() || blk->HasUndeterminedOutgoingEdges() || blk->IsFallThroughToFunction()) {
+      bw.has_unresolved_exit = true;
     }
     for (const auto& e : edges) {
       if (e.target) {
-        bw.succs.push_back(e.target->GetStart());
+        bw.edges.push_back(EdgeInfo{e.target->GetStart(), e.type});
       } else {
-        bw.has_call_or_exit = true;
+        bw.has_unresolved_exit = true;
       }
     }
     order.push_back(start);
@@ -177,207 +479,110 @@ void analyze_vfpu_prefixes(BinaryView* view, const std::vector<Ref<BasicBlock>>&
 
   if (order.empty()) return;
 
-  // Worklist forward dataflow over (spfx, tpfx, dpfx).
+  // Pass 1: Worklist forward dataflow over (spfx, tpfx, dpfx), starting from explicit entry_addr.
   std::unordered_map<uint64_t, VfpuPrefixState> in_state;
-  std::unordered_map<uint64_t, VfpuPrefixState> out_state;
+  std::unordered_map<uint64_t, BlockOutStates> out_state;
   std::deque<uint64_t> worklist;
   std::unordered_set<uint64_t> in_queue;
 
-  // Seed entry block (first block in list, or lowest address).
-  const uint64_t entry = order[0];
+  auto run_state_worklist = [&]() {
+    while (!worklist.empty()) {
+      const uint64_t bstart = worklist.front();
+      worklist.pop_front();
+      in_queue.erase(bstart);
+
+      auto bit = bmap.find(bstart);
+      if (bit == bmap.end()) continue;
+      const BlockWords& bw = bit->second;
+
+      const BlockOutStates out = simulate_block_states(bw, in_state[bstart]);
+      auto oit = out_state.find(bstart);
+      if (oit != out_state.end() && oit->second == out) continue;
+      out_state[bstart] = out;
+
+      for (const auto& edge : bw.edges) {
+        if (bmap.find(edge.target) == bmap.end()) continue;
+        const VfpuPrefixState& edge_st = (edge.type == FalseBranch) ? out.fallthrough : out.taken;
+        auto sit = in_state.find(edge.target);
+        bool changed = false;
+        if (sit == in_state.end()) {
+          in_state[edge.target] = edge_st;
+          changed = true;
+        } else {
+          changed = merge_prefix_state(sit->second, edge_st);
+        }
+        if (changed && in_queue.insert(edge.target).second) {
+          worklist.push_back(edge.target);
+        }
+      }
+    }
+  };
+
+  const uint64_t entry = bmap.count(entry_addr) ? entry_addr : order[0];
   in_state[entry] = VfpuPrefixState{};
   worklist.push_back(entry);
   in_queue.insert(entry);
+  run_state_worklist();
 
+  // Seed any blocks unreachable from entry (e.g. indirect-jump islands) conservatively with Unknown!
+  for (uint64_t bstart : order) {
+    if (in_state.find(bstart) == in_state.end()) {
+      in_state[bstart] = unknown_prefix_state();
+      if (in_queue.insert(bstart).second) worklist.push_back(bstart);
+    }
+  }
+  run_state_worklist();
+
+  // Pass 2: Multi-hop reaching-definitions dataflow for exact elision soundness.
+  std::unordered_map<uint64_t, DefSets> reach_in;
+  std::unordered_map<uint64_t, BlockOutDefs> reach_out;
+  for (uint64_t bstart : order) {
+    reach_in[bstart] = DefSets{};
+    if (in_queue.insert(bstart).second) worklist.push_back(bstart);
+  }
   while (!worklist.empty()) {
     const uint64_t bstart = worklist.front();
     worklist.pop_front();
     in_queue.erase(bstart);
 
-    auto bit = bmap.find(bstart);
-    if (bit == bmap.end()) continue;
-    const BlockWords& bw = bit->second;
+    const BlockWords& bw = bmap[bstart];
+    const BlockOutDefs out = simulate_block_defs(bw, in_state[bstart], reach_in[bstart], nullptr, nullptr, nullptr);
+    auto oit = reach_out.find(bstart);
+    if (oit != reach_out.end() && oit->second == out) continue;
+    reach_out[bstart] = out;
 
-    VfpuPrefixState st = in_state[bstart];
-    for (size_t i = 0; i < bw.words.size(); ++i) {
-      const uint64_t addr = bw.start + i * 4;
-      const uint32_t w = bw.words[i];
-      VfpuDecoded v;
-      if (decode_vfpu_detailed(w, addr, v)) {
-        switch (v.prefix_behavior) {
-          case VfpuPrefixBehavior::Preserves:
-            break;
-          case VfpuPrefixBehavior::SetsSpfx:
-            st.spfx_known = true;
-            st.spfx = v.uimm;
-            break;
-          case VfpuPrefixBehavior::SetsTpfx:
-            st.tpfx_known = true;
-            st.tpfx = v.uimm;
-            break;
-          case VfpuPrefixBehavior::SetsDpfx:
-            st.dpfx_known = true;
-            st.dpfx = v.uimm;
-            break;
-          case VfpuPrefixBehavior::WritesCtrlReg:
-            if (v.ctrl == 0) st.spfx_known = false;
-            else if (v.ctrl == 1) st.tpfx_known = false;
-            else if (v.ctrl == 2) st.dpfx_known = false;
-            break;
-          case VfpuPrefixBehavior::Consumes:
-            st = VfpuPrefixState{};
-            break;
-        }
-      } else {
-        // Scalar MIPS instructions preserve prefixes!
-        // Only reset to unknown-safe default across function calls (jal/jalr) whose callee may use VFPU.
-        MipsInsn mi;
-        if (decode_mips(MipsProfile::Allegrex, w, addr, mi)) {
-          if (mi.branch_kind == BranchKind::Call || mi.branch_kind == BranchKind::IndirectCall ||
-              mi.branch_kind == BranchKind::ConditionalCall) {
-            // Note: delay slot at i+1 executes BEFORE the call; wait until after delay slot!
-            if (i + 1 < bw.words.size()) {
-              VfpuDecoded dv;
-              if (decode_vfpu_detailed(bw.words[i + 1], addr + 4, dv)) {
-                if (dv.prefix_behavior == VfpuPrefixBehavior::SetsSpfx) {
-                  st.spfx_known = true;
-                  st.spfx = dv.uimm;
-                } else if (dv.prefix_behavior == VfpuPrefixBehavior::SetsTpfx) {
-                  st.tpfx_known = true;
-                  st.tpfx = dv.uimm;
-                } else if (dv.prefix_behavior == VfpuPrefixBehavior::SetsDpfx) {
-                  st.dpfx_known = true;
-                  st.dpfx = dv.uimm;
-                } else if (dv.prefix_behavior == VfpuPrefixBehavior::Consumes) {
-                  st = VfpuPrefixState{};
-                }
-              }
-              ++i;
-            }
-            // Callee returns with clean default prefixes per PSP ABI.
-            st = VfpuPrefixState{};
-          }
-        }
-      }
-    }
-
-    auto oit = out_state.find(bstart);
-    if (oit != out_state.end() && oit->second == st) continue;
-    out_state[bstart] = st;
-
-    for (uint64_t succ : bw.succs) {
-      if (bmap.find(succ) == bmap.end()) continue;
-      auto sit = in_state.find(succ);
-      bool changed = false;
-      if (sit == in_state.end()) {
-        in_state[succ] = st;
-        changed = true;
-      } else {
-        changed = merge_prefix_state(sit->second, st);
-      }
-      if (changed && in_queue.insert(succ).second) {
-        worklist.push_back(succ);
+    for (const auto& edge : bw.edges) {
+      if (bmap.find(edge.target) == bmap.end()) continue;
+      const DefSets& edge_defs = (edge.type == FalseBranch) ? out.fallthrough : out.taken;
+      if (union_def_sets(reach_in[edge.target], edge_defs) && in_queue.insert(edge.target).second) {
+        worklist.push_back(edge.target);
       }
     }
   }
 
-  // Final pass: record exact prefix states at every Consumes site, and mark vpfxs/vpfxt/vpfxd
-  // instructions eligible for elision when their value is consumed locally with static knowledge.
+  // Pass 3: Record prefix states at Consumes sites and identify every non-elidable vpfx* def.
   std::unordered_set<uint64_t> all_pfx_defs;
   std::unordered_set<uint64_t> non_elidable_defs;
 
   for (uint64_t bstart : order) {
-    auto it = in_state.find(bstart);
-    if (it == in_state.end()) continue;
     const BlockWords& bw = bmap[bstart];
-    VfpuPrefixState st = it->second;
+    const BlockOutDefs out =
+        simulate_block_defs(bw, in_state[bstart], reach_in[bstart], &all_pfx_defs, &non_elidable_defs, &fn_ctx);
 
-    uint64_t cur_s_def = 0;
-    uint64_t cur_t_def = 0;
-    uint64_t cur_d_def = 0;
-
-    for (size_t i = 0; i < bw.words.size(); ++i) {
-      const uint64_t addr = bw.start + i * 4;
-      const uint32_t w = bw.words[i];
-      VfpuDecoded v;
-      if (decode_vfpu_detailed(w, addr, v)) {
-        switch (v.prefix_behavior) {
-          case VfpuPrefixBehavior::Preserves:
-            break;
-          case VfpuPrefixBehavior::SetsSpfx:
-            st.spfx_known = true;
-            st.spfx = v.uimm;
-            cur_s_def = addr;
-            all_pfx_defs.insert(addr);
-            break;
-          case VfpuPrefixBehavior::SetsTpfx:
-            st.tpfx_known = true;
-            st.tpfx = v.uimm;
-            cur_t_def = addr;
-            all_pfx_defs.insert(addr);
-            break;
-          case VfpuPrefixBehavior::SetsDpfx:
-            st.dpfx_known = true;
-            st.dpfx = v.uimm;
-            cur_d_def = addr;
-            all_pfx_defs.insert(addr);
-            break;
-          case VfpuPrefixBehavior::WritesCtrlReg:
-            if (v.ctrl == 0) { st.spfx_known = false; cur_s_def = 0; }
-            else if (v.ctrl == 1) { st.tpfx_known = false; cur_t_def = 0; }
-            else if (v.ctrl == 2) { st.dpfx_known = false; cur_d_def = 0; }
-            break;
-          case VfpuPrefixBehavior::Consumes:
-            if (!st.is_default()) {
-              fn_ctx.vfpu_prefixes[addr] = st;
-            }
-            if (!st.spfx_known && cur_s_def) non_elidable_defs.insert(cur_s_def);
-            if (!st.tpfx_known && cur_t_def) non_elidable_defs.insert(cur_t_def);
-            if (!st.dpfx_known && cur_d_def) non_elidable_defs.insert(cur_d_def);
-            st = VfpuPrefixState{};
-            cur_s_def = cur_t_def = cur_d_def = 0;
-            break;
-        }
-      } else {
-        MipsInsn mi;
-        if (decode_mips(MipsProfile::Allegrex, w, addr, mi) &&
-            (mi.branch_kind == BranchKind::Call || mi.branch_kind == BranchKind::IndirectCall ||
-             mi.branch_kind == BranchKind::ConditionalCall)) {
-          // A prefix active across a function call cannot be elided.
-          if (cur_s_def) non_elidable_defs.insert(cur_s_def);
-          if (cur_t_def) non_elidable_defs.insert(cur_t_def);
-          if (cur_d_def) non_elidable_defs.insert(cur_d_def);
-          st = VfpuPrefixState{};
-          cur_s_def = cur_t_def = cur_d_def = 0;
+    if (bw.has_unresolved_exit) {
+      for (size_t k = 0; k < 3; ++k) {
+        for (uint64_t d : out.taken[k]) non_elidable_defs.insert(d);
+        for (uint64_t d : out.fallthrough[k]) non_elidable_defs.insert(d);
+      }
+    }
+    for (const auto& edge : bw.edges) {
+      if (bmap.find(edge.target) == bmap.end()) {
+        const DefSets& edge_defs = (edge.type == FalseBranch) ? out.fallthrough : out.taken;
+        for (size_t k = 0; k < 3; ++k) {
+          for (uint64_t d : edge_defs[k]) non_elidable_defs.insert(d);
         }
       }
     }
-
-    // If a prefix definition is still live leaving a block that exits the function or branches to a block
-    // with Unknown incoming prefix, do NOT elide it!
-    auto check_live_out = [&](uint64_t def_addr, int which) {
-      if (!def_addr) return;
-      if (bw.has_call_or_exit) {
-        non_elidable_defs.insert(def_addr);
-        return;
-      }
-      for (uint64_t succ : bw.succs) {
-        auto sit = in_state.find(succ);
-        if (sit == in_state.end()) {
-          non_elidable_defs.insert(def_addr);
-          return;
-        }
-        const bool known = (which == 0) ? sit->second.spfx_known
-                                        : ((which == 1) ? sit->second.tpfx_known : sit->second.dpfx_known);
-        if (!known) {
-          non_elidable_defs.insert(def_addr);
-          return;
-        }
-      }
-    };
-    check_live_out(cur_s_def, 0);
-    check_live_out(cur_t_def, 1);
-    check_live_out(cur_d_def, 2);
   }
 
   for (uint64_t def : all_pfx_defs) {

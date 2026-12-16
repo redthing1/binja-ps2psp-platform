@@ -72,7 +72,16 @@ void add_mem(std::vector<InstructionTextToken>& t, int32_t off, uint32_t base) {
   t.emplace_back(EndMemoryOperandToken, ")");
 }
 
-const char* fpu_cmp_mnemonic(uint8_t cond) {
+const char* fpu_cmp_mnemonic(MipsProfile profile, uint8_t cond) {
+  if (profile == MipsProfile::R5900) {
+    switch (cond & 0xFu) {
+      case 0: return "c.f.s";
+      case 2: return "c.eq.s";
+      case 4: return "c.lt.s";
+      case 6: return "c.le.s";
+      default: break;
+    }
+  }
   static constexpr const char* kCmp[16] = {
       "c.f.s",   "c.un.s",  "c.eq.s",  "c.ueq.s", "c.olt.s", "c.ult.s", "c.ole.s", "c.ule.s",
       "c.sf.s",  "c.ngle.s","c.seq.s", "c.ngl.s", "c.lt.s",  "c.nge.s", "c.le.s",  "c.ngt.s",
@@ -392,12 +401,12 @@ void format_mips_insn(MipsProfile profile, const MipsInsn& insn, uint64_t addr, 
 
     case MipsOp::Add: emit_r3("add"); break;
     case MipsOp::Addu:
-      if (insn.rt == REG_ZERO && profile != MipsProfile::R5900) {
+      if ((insn.rt == REG_ZERO || insn.rs == REG_ZERO) && profile != MipsProfile::R5900) {
         add_mnemonic(tokens, "move");
         add_pad(tokens, "move");
         add_gpr(tokens, insn.rd);
         add_sep(tokens);
-        add_gpr(tokens, insn.rs);
+        add_gpr(tokens, insn.rt == REG_ZERO ? insn.rs : insn.rt);
       } else {
         emit_r3("addu");
       }
@@ -406,12 +415,12 @@ void format_mips_insn(MipsProfile profile, const MipsInsn& insn, uint64_t addr, 
     case MipsOp::Subu: emit_r3("subu"); break;
     case MipsOp::And: emit_r3("and"); break;
     case MipsOp::Or:
-      if (insn.rt == REG_ZERO) {
+      if (insn.rt == REG_ZERO || insn.rs == REG_ZERO) {
         add_mnemonic(tokens, "move");
         add_pad(tokens, "move");
         add_gpr(tokens, insn.rd);
         add_sep(tokens);
-        add_gpr(tokens, insn.rs);
+        add_gpr(tokens, insn.rt == REG_ZERO ? insn.rs : insn.rt);
       } else {
         emit_r3("or");
       }
@@ -422,12 +431,12 @@ void format_mips_insn(MipsProfile profile, const MipsInsn& insn, uint64_t addr, 
     case MipsOp::Sltu: emit_r3("sltu"); break;
     case MipsOp::Dadd: emit_r3("dadd"); break;
     case MipsOp::Daddu:
-      if (insn.rt == REG_ZERO) {
+      if (insn.rt == REG_ZERO || insn.rs == REG_ZERO) {
         add_mnemonic(tokens, "move");
         add_pad(tokens, "move");
         add_gpr(tokens, insn.rd);
         add_sep(tokens);
-        add_gpr(tokens, insn.rs);
+        add_gpr(tokens, insn.rt == REG_ZERO ? insn.rs : insn.rt);
       } else {
         emit_r3("daddu");
       }
@@ -813,7 +822,7 @@ void format_mips_insn(MipsProfile profile, const MipsInsn& insn, uint64_t addr, 
     case MipsOp::CvtWS: emit_f2("cvt.w.s", insn.sa, insn.rd); break;
     case MipsOp::CvtSW: emit_f2("cvt.s.w", insn.sa, insn.rd); break;
     case MipsOp::CmpS: {
-      const char* mnem = fpu_cmp_mnemonic(insn.cond);
+      const char* mnem = fpu_cmp_mnemonic(profile, insn.cond);
       add_mnemonic(tokens, mnem);
       add_pad(tokens, mnem);
       add_fpr(tokens, insn.rd);

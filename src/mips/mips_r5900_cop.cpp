@@ -92,7 +92,7 @@ uint32_t vu0_ctrl_reg(uint8_t idx) {
     case 28: return REG_VFBRST;
     case 29: return REG_VVPU_STAT;
     case 31: return REG_VCMSAR1;
-    default: return REG_VSTATUS;
+    default: return UINT32_MAX;
   }
 }
 
@@ -141,37 +141,48 @@ void write_qword_from_temp(LowLevelILFunction& il, uint8_t r, uint32_t temp16) {
 }
 
 void emit_mmi_binary(LowLevelILFunction& il, uint32_t intrin, uint8_t rd, uint8_t rs, uint8_t rt) {
-  ExprId a = read_qword(il, rs, 0);
-  ExprId b = read_qword(il, rt, 2);
   if (rd == REG_ZERO) {
-    il.AddInstruction(il.Intrinsic({}, intrin, {a, b}));
+    il.AddInstruction(il.Nop());
     return;
   }
+  ExprId a = read_qword(il, rs, 0);
+  ExprId b = read_qword(il, rt, 2);
   il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(LLIL_TEMP(4))}, intrin, {a, b}));
   write_qword_from_temp(il, rd, LLIL_TEMP(4));
 }
 
 void emit_mmi_unary(LowLevelILFunction& il, uint32_t intrin, uint8_t rd, uint8_t rt) {
+  if (rd == REG_ZERO) {
+    il.AddInstruction(il.Nop());
+    return;
+  }
   ExprId a = read_qword(il, rt, 0);
-  if (rd == REG_ZERO) return;
   il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(LLIL_TEMP(2))}, intrin, {a}));
   write_qword_from_temp(il, rd, LLIL_TEMP(2));
 }
 
 void emit_mmi_shift_imm(LowLevelILFunction& il, uint32_t intrin, uint8_t rd, uint8_t rt, uint8_t sa) {
+  if (rd == REG_ZERO) {
+    il.AddInstruction(il.Nop());
+    return;
+  }
   ExprId a = read_qword(il, rt, 0);
-  if (rd == REG_ZERO) return;
   il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(LLIL_TEMP(2))}, intrin, {a, il.Const(4, sa)}));
   write_qword_from_temp(il, rd, LLIL_TEMP(2));
 }
 
-void emit_mmi_mul_acc(LowLevelILFunction& il, uint32_t intrin, uint8_t rd, uint8_t rs, uint8_t rt) {
+void emit_mmi_mul_acc(LowLevelILFunction& il, uint32_t intrin, uint8_t rd, uint8_t rs, uint8_t rt, bool reads_acc) {
   ExprId a = read_qword(il, rs, 0);
   ExprId b = read_qword(il, rt, 2);
+  std::vector<ExprId> params = {a, b};
+  if (reads_acc) {
+    params.push_back(il.RegisterSplit(8, REG_LO1, REG_LO));
+    params.push_back(il.RegisterSplit(8, REG_HI1, REG_HI));
+  }
   il.AddInstruction(il.Intrinsic(
       {RegisterOrFlag::Register(LLIL_TEMP(4)), RegisterOrFlag::Register(LLIL_TEMP(5)),
        RegisterOrFlag::Register(LLIL_TEMP(6))},
-      intrin, {a, b}));
+      intrin, params));
   write_qword_from_temp(il, rd, LLIL_TEMP(4));
   il.AddInstruction(il.SetRegisterSplit(8, REG_LO1, REG_LO, il.Register(16, LLIL_TEMP(5))));
   il.AddInstruction(il.SetRegisterSplit(8, REG_HI1, REG_HI, il.Register(16, LLIL_TEMP(6))));
@@ -918,10 +929,14 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
     case MipsOp::MmiDiv1:
     case MipsOp::MmiDivu1: {
       bool is_signed = (insn.op == MipsOp::MmiDiv1);
-      ExprId a = read_gpr32(il, insn.rs);
-      ExprId b = read_gpr32(il, insn.rt);
-      il.AddInstruction(il.SetRegister(8, REG_LO1, il.SignExtend(8, is_signed ? il.DivSigned(4, a, b) : il.DivUnsigned(4, a, b))));
-      il.AddInstruction(il.SetRegister(8, REG_HI1, il.SignExtend(8, is_signed ? il.ModSigned(4, a, b) : il.ModUnsigned(4, a, b))));
+      il.AddInstruction(il.SetRegister(
+          8, REG_LO1,
+          il.SignExtend(8, is_signed ? il.DivSigned(4, read_gpr32(il, insn.rs), read_gpr32(il, insn.rt))
+                                     : il.DivUnsigned(4, read_gpr32(il, insn.rs), read_gpr32(il, insn.rt)))));
+      il.AddInstruction(il.SetRegister(
+          8, REG_HI1,
+          il.SignExtend(8, is_signed ? il.ModSigned(4, read_gpr32(il, insn.rs), read_gpr32(il, insn.rt))
+                                     : il.ModUnsigned(4, read_gpr32(il, insn.rs), read_gpr32(il, insn.rt)))));
       return true;
     }
     case MipsOp::MmiMfhi1:
@@ -952,8 +967,10 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
       return true;
     case MipsOp::Pmthl: {
       ExprId src = read_qword(il, insn.rs, 0);
+      ExprId lo128 = il.RegisterSplit(8, REG_LO1, REG_LO);
+      ExprId hi128 = il.RegisterSplit(8, REG_HI1, REG_HI);
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(LLIL_TEMP(2)), RegisterOrFlag::Register(LLIL_TEMP(3))},
-                                     INTRIN_MMI_PMTHL, {src}));
+                                     INTRIN_MMI_PMTHL, {src, lo128, hi128}));
       il.AddInstruction(il.SetRegisterSplit(8, REG_LO1, REG_LO, il.Register(16, LLIL_TEMP(2))));
       il.AddInstruction(il.SetRegisterSplit(8, REG_HI1, REG_HI, il.Register(16, LLIL_TEMP(3))));
       return true;
@@ -1094,29 +1111,31 @@ bool lift_r5900_mmi(const MipsInsn& insn, LowLevelILFunction& il) {
     case MipsOp::Psllw: emit_mmi_shift_imm(il, INTRIN_MMI_PSLLW, insn.rd, insn.rt, insn.sa); return true;
     case MipsOp::Psrlw: emit_mmi_shift_imm(il, INTRIN_MMI_PSRLW, insn.rd, insn.rt, insn.sa); return true;
     case MipsOp::Psraw: emit_mmi_shift_imm(il, INTRIN_MMI_PSRAW, insn.rd, insn.rt, insn.sa); return true;
-    case MipsOp::Psllvw: emit_mmi_binary(il, INTRIN_MMI_PSLLVW, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Psrlvw: emit_mmi_binary(il, INTRIN_MMI_PSRLVW, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Psravw: emit_mmi_binary(il, INTRIN_MMI_PSRAVW, insn.rd, insn.rs, insn.rt); return true;
+    case MipsOp::Psllvw: emit_mmi_binary(il, INTRIN_MMI_PSLLVW, insn.rd, insn.rt, insn.rs); return true;
+    case MipsOp::Psrlvw: emit_mmi_binary(il, INTRIN_MMI_PSRLVW, insn.rd, insn.rt, insn.rs); return true;
+    case MipsOp::Psravw: emit_mmi_binary(il, INTRIN_MMI_PSRAVW, insn.rd, insn.rt, insn.rs); return true;
     case MipsOp::Qfsrv: {
+      if (insn.rd == REG_ZERO) {
+        il.AddInstruction(il.Nop());
+        return true;
+      }
       ExprId a = read_qword(il, insn.rs, 0);
       ExprId b = read_qword(il, insn.rt, 2);
-      if (insn.rd != REG_ZERO) {
-        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(LLIL_TEMP(4))}, INTRIN_MMI_QFSRV,
-                                       {a, b, il.Register(4, REG_SA)}));
-        write_qword_from_temp(il, insn.rd, LLIL_TEMP(4));
-      }
+      il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(LLIL_TEMP(4))}, INTRIN_MMI_QFSRV,
+                                     {a, b, il.Register(4, REG_SA)}));
+      write_qword_from_temp(il, insn.rd, LLIL_TEMP(4));
       return true;
     }
-    case MipsOp::Pmultw: emit_mmi_mul_acc(il, INTRIN_MMI_PMULTW, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Pmultuw: emit_mmi_mul_acc(il, INTRIN_MMI_PMULTUW, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Pmulth: emit_mmi_mul_acc(il, INTRIN_MMI_PMULTH, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Pmaddw: emit_mmi_mul_acc(il, INTRIN_MMI_PMADDW, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Pmadduw: emit_mmi_mul_acc(il, INTRIN_MMI_PMADDUW, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Pmaddh: emit_mmi_mul_acc(il, INTRIN_MMI_PMADDH, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Pmsubw: emit_mmi_mul_acc(il, INTRIN_MMI_PMSUBW, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Pmsubh: emit_mmi_mul_acc(il, INTRIN_MMI_PMSUBH, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Phmadh: emit_mmi_mul_acc(il, INTRIN_MMI_PHMADH, insn.rd, insn.rs, insn.rt); return true;
-    case MipsOp::Phmsbh: emit_mmi_mul_acc(il, INTRIN_MMI_PHMSBH, insn.rd, insn.rs, insn.rt); return true;
+    case MipsOp::Pmultw: emit_mmi_mul_acc(il, INTRIN_MMI_PMULTW, insn.rd, insn.rs, insn.rt, false); return true;
+    case MipsOp::Pmultuw: emit_mmi_mul_acc(il, INTRIN_MMI_PMULTUW, insn.rd, insn.rs, insn.rt, false); return true;
+    case MipsOp::Pmulth: emit_mmi_mul_acc(il, INTRIN_MMI_PMULTH, insn.rd, insn.rs, insn.rt, false); return true;
+    case MipsOp::Pmaddw: emit_mmi_mul_acc(il, INTRIN_MMI_PMADDW, insn.rd, insn.rs, insn.rt, true); return true;
+    case MipsOp::Pmadduw: emit_mmi_mul_acc(il, INTRIN_MMI_PMADDUW, insn.rd, insn.rs, insn.rt, true); return true;
+    case MipsOp::Pmaddh: emit_mmi_mul_acc(il, INTRIN_MMI_PMADDH, insn.rd, insn.rs, insn.rt, true); return true;
+    case MipsOp::Pmsubw: emit_mmi_mul_acc(il, INTRIN_MMI_PMSUBW, insn.rd, insn.rs, insn.rt, true); return true;
+    case MipsOp::Pmsubh: emit_mmi_mul_acc(il, INTRIN_MMI_PMSUBH, insn.rd, insn.rs, insn.rt, true); return true;
+    case MipsOp::Phmadh: emit_mmi_mul_acc(il, INTRIN_MMI_PHMADH, insn.rd, insn.rs, insn.rt, false); return true;
+    case MipsOp::Phmsbh: emit_mmi_mul_acc(il, INTRIN_MMI_PHMSBH, insn.rd, insn.rs, insn.rt, false); return true;
     case MipsOp::Pdivw: emit_mmi_div(il, INTRIN_MMI_PDIVW, insn.rs, insn.rt); return true;
     case MipsOp::Pdivuw: emit_mmi_div(il, INTRIN_MMI_PDIVUW, insn.rs, insn.rt); return true;
     case MipsOp::Pdivbw: emit_mmi_div(il, INTRIN_MMI_PDIVBW, insn.rs, insn.rt); return true;
@@ -1193,23 +1212,33 @@ bool lift_r5900_cop2(const MipsInsn& insn, uint64_t, LowLevelILFunction& il) {
       return true;
     case MipsOp::Qmtc2:
       if (insn.rd != 0) {
-        ExprId lo = read_gpr64(il, insn.rt);
-        ExprId hi = read_gpr_hi64(il, insn.rt);
-        write_vf(il, insn.rd, 0, il.LowPart(4, lo));
-        write_vf(il, insn.rd, 1, il.LowPart(4, il.LogicalShiftRight(8, lo, il.Const(4, 32))));
-        write_vf(il, insn.rd, 2, il.LowPart(4, hi));
-        write_vf(il, insn.rd, 3, il.LowPart(4, il.LogicalShiftRight(8, hi, il.Const(4, 32))));
+        write_vf(il, insn.rd, 0, il.LowPart(4, read_gpr64(il, insn.rt)));
+        write_vf(il, insn.rd, 1, il.LowPart(4, il.LogicalShiftRight(8, read_gpr64(il, insn.rt), il.Const(4, 32))));
+        write_vf(il, insn.rd, 2, il.LowPart(4, read_gpr_hi64(il, insn.rt)));
+        write_vf(il, insn.rd, 3, il.LowPart(4, il.LogicalShiftRight(8, read_gpr_hi64(il, insn.rt), il.Const(4, 32))));
       }
       return true;
     case MipsOp::Cfc2:
       if (insn.rt != REG_ZERO) {
-        ExprId val = (insn.rd == 0) ? il.Const(4, 0) : il.Register(4, vu0_ctrl_reg(insn.rd));
-        il.AddInstruction(il.SetRegister(8, insn.rt, il.SignExtend(8, val)));
+        const uint32_t cr = vu0_ctrl_reg(insn.rd);
+        if (insn.rd == 0 || cr == UINT32_MAX) {
+          il.AddInstruction(il.SetRegister(8, insn.rt, il.Const(8, 0)));
+        } else if (insn.rd < 16) {
+          // VU0 integer regs vi1..vi15 are 16-bit and sign-extend from bit 15 on CFC2.
+          il.AddInstruction(il.SetRegister(8, insn.rt, il.SignExtend(8, il.LowPart(2, il.Register(4, cr)))));
+        } else {
+          il.AddInstruction(il.SetRegister(8, insn.rt, il.SignExtend(8, il.Register(4, cr))));
+        }
       }
       return true;
     case MipsOp::Ctc2:
       if (insn.rd != 0) {
-        il.AddInstruction(il.SetRegister(4, vu0_ctrl_reg(insn.rd), read_gpr32(il, insn.rt)));
+        const uint32_t cr = vu0_ctrl_reg(insn.rd);
+        if (cr != UINT32_MAX) {
+          il.AddInstruction(il.SetRegister(4, cr, read_gpr32(il, insn.rt)));
+        } else {
+          il.AddInstruction(il.Nop());
+        }
       }
       return true;
     case MipsOp::Vcallms:
@@ -1551,8 +1580,8 @@ bool lift_r5900_cop2(const MipsInsn& insn, uint64_t, LowLevelILFunction& il) {
       write_vi(il, insn.rt, read_vf(il, insn.rd, insn.fsf));
       return true;
     case MipsOp::Vmfir: {
-      ExprId sx = il.SignExtend(4, il.LowPart(2, read_vi(il, insn.rd)));
-      apply_vec(false, insn.rt, [&](uint8_t) { return sx; });
+      il.AddInstruction(il.SetRegister(4, LLIL_TEMP(4), il.SignExtend(4, il.LowPart(2, read_vi(il, insn.rd)))));
+      apply_vec(false, insn.rt, [&](uint8_t) { return il.Register(4, LLIL_TEMP(4)); });
       return true;
     }
     case MipsOp::Viadd:

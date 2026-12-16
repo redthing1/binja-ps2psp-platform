@@ -1,4 +1,5 @@
 #include "mips/mips_arch.hpp"
+#include "mips/vfpu_types.hpp"
 #include "lowlevelilinstruction.h"
 
 #include <algorithm>
@@ -28,9 +29,16 @@ inline void write_u32_le(uint8_t* p, uint32_t v) {
   p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
 }
 
-// Track GPRs written by a decoded scalar instruction for safe non-adjacent unaligned pair fusion.
+// Track GPRs written by a decoded instruction for safe non-adjacent unaligned pair fusion.
 bool insn_writes_gpr(const MipsInsn& insn, uint8_t reg) {
   if (reg == REG_ZERO) return false;
+  if (insn.op == MipsOp::VfpuOp) {
+    VfpuDecoded v;
+    if (decode_vfpu_detailed(insn.word, 0, v)) {
+      return (v.op == VfpuOp::Mfv || v.op == VfpuOp::Mfvc) && v.gpr == reg;
+    }
+    return false;
+  }
   switch (insn.op) {
     case MipsOp::Sll: case MipsOp::Srl: case MipsOp::Sra: case MipsOp::Rotr:
     case MipsOp::Sllv: case MipsOp::Srlv: case MipsOp::Srav: case MipsOp::Rotrv:
@@ -71,10 +79,18 @@ bool insn_writes_gpr(const MipsInsn& insn, uint8_t reg) {
 }
 
 bool insn_is_store(const MipsInsn& insn) {
+  if (insn.op == MipsOp::VfpuOp) {
+    VfpuDecoded v;
+    if (decode_vfpu_detailed(insn.word, 0, v)) {
+      return v.op == VfpuOp::SvS || v.op == VfpuOp::SvQ || v.op == VfpuOp::SvlQ || v.op == VfpuOp::SvrQ;
+    }
+    return false;
+  }
   switch (insn.op) {
     case MipsOp::Sb: case MipsOp::Sh: case MipsOp::Sw: case MipsOp::Sd: case MipsOp::Sq:
     case MipsOp::Swl: case MipsOp::Swr: case MipsOp::Sdl: case MipsOp::Sdr:
     case MipsOp::Sc: case MipsOp::Swc1: case MipsOp::Sqc2: case MipsOp::Cache:
+    case MipsOp::Sync: case MipsOp::Synci:
       return true;
     default:
       return false;
@@ -82,11 +98,19 @@ bool insn_is_store(const MipsInsn& insn) {
 }
 
 bool insn_is_load(const MipsInsn& insn) {
+  if (insn.op == MipsOp::VfpuOp) {
+    VfpuDecoded v;
+    if (decode_vfpu_detailed(insn.word, 0, v)) {
+      return v.op == VfpuOp::LvS || v.op == VfpuOp::LvQ || v.op == VfpuOp::LvlQ || v.op == VfpuOp::LvrQ;
+    }
+    return false;
+  }
   switch (insn.op) {
     case MipsOp::Lb: case MipsOp::Lbu: case MipsOp::Lh: case MipsOp::Lhu:
     case MipsOp::Lw: case MipsOp::Lwu: case MipsOp::Ld: case MipsOp::Lq:
     case MipsOp::Lwl: case MipsOp::Lwr: case MipsOp::Ldl: case MipsOp::Ldr:
     case MipsOp::Ll: case MipsOp::Lwc1: case MipsOp::Lqc2:
+    case MipsOp::Sync: case MipsOp::Synci:
       return true;
     default:
       return false;
@@ -136,6 +160,9 @@ void detect_unaligned_pairs_in_block(MipsProfile profile, uint64_t start, const 
       default: continue;
     }
 
+    // Reject self-clobbering base loads like `lwl $t0, 3($t0); lwr $t0, 0($t0)`.
+    if (!is_store_pair && a.rs == a.rt) continue;
+
     // Search up to 8 instructions forward inside the same basic block.
     const size_t limit = std::min(count, i + 9);
     for (size_t j = i + 1; j < limit; ++j) {
@@ -163,8 +190,8 @@ void detect_unaligned_pairs_in_block(MipsProfile profile, uint64_t start, const 
         // Load pair: stop if intervening instruction reads the half-loaded dest reg or writes memory.
         if (insn_reads_gpr(b, a.rt) || insn_is_store(b)) break;
       } else {
-        // Store pair: stop if intervening instruction loads from memory (potential aliasing).
-        if (insn_is_load(b)) break;
+        // Store pair: stop if intervening instruction loads or stores memory (potential aliasing).
+        if (insn_is_load(b) || insn_is_store(b)) break;
       }
     }
   }
@@ -216,6 +243,7 @@ bool get_next_function_after(BinaryView* data, Platform* platform, uint64_t addr
 
 std::unique_ptr<MipsFnCtx> build_mips_fn_context(MipsProfile profile, BinaryView* view,
                                                  const std::vector<Ref<BasicBlock>>& blocks,
+                                                 uint64_t entry_addr,
                                                  LifterInstructionData* instr_data) {
   auto ctx = std::make_unique<MipsFnCtx>();
   for (const auto& blk : blocks) {
@@ -234,7 +262,7 @@ std::unique_ptr<MipsFnCtx> build_mips_fn_context(MipsProfile profile, BinaryView
     }
   }
   if (profile == MipsProfile::Allegrex) {
-    analyze_vfpu_prefixes(view, blocks, *ctx);
+    analyze_vfpu_prefixes(view, blocks, entry_addr, *ctx);
   }
   return ctx;
 }
@@ -392,9 +420,7 @@ std::string MipsArchitecture::GetIntrinsicName(uint32_t id) {
     case INTRIN_WSBH: return "__wsbh";
     case INTRIN_WSBW: return "__bswap32";
     case INTRIN_BITREV: return "__bitrev32";
-    case INTRIN_FPU_RSQRT_S: return "__rsqrt_s";
     case INTRIN_FPU_ROUND_W_S: return "__round_w_s";
-    case INTRIN_FPU_TRUNC_W_S: return "__trunc_w_s";
     case INTRIN_FPU_CEIL_W_S: return "__ceil_w_s";
     case INTRIN_FPU_FLOOR_W_S: return "__floor_w_s";
     case INTRIN_FPU_MAX_S: return "__fmax_s";
@@ -514,6 +540,8 @@ std::string MipsArchitecture::GetIntrinsicName(uint32_t id) {
     case INTRIN_VFPU_SGN: return "__vfpu_sgn";
     case INTRIN_VFPU_SAT0: return "__vfpu_sat0";
     case INTRIN_VFPU_SAT1: return "__vfpu_sat1";
+    case INTRIN_VFPU_APPLY_ST_PFX: return "__vfpu_apply_st_pfx";
+    case INTRIN_VFPU_APPLY_D_PFX: return "__vfpu_apply_d_pfx";
 
     case INTRIN_MFC0: return "__mfc0";
     case INTRIN_MTC0: return "__mtc0";
@@ -580,16 +608,21 @@ std::vector<NameAndType> MipsArchitecture::GetIntrinsicInputs(uint32_t id) {
   switch (id) {
     case INTRIN_CLZ: case INTRIN_CLO: case INTRIN_WSBH: case INTRIN_WSBW: case INTRIN_BITREV:
       return {{"val", u32}};
-    case INTRIN_FPU_RSQRT_S: case INTRIN_FPU_MAX_S: case INTRIN_FPU_MIN_S:
+    case INTRIN_FPU_MAX_S: case INTRIN_FPU_MIN_S:
       return {{"a", f32}, {"b", f32}};
-    case INTRIN_FPU_ROUND_W_S: case INTRIN_FPU_TRUNC_W_S: case INTRIN_FPU_CEIL_W_S: case INTRIN_FPU_FLOOR_W_S:
+    case INTRIN_FPU_ROUND_W_S: case INTRIN_FPU_CEIL_W_S: case INTRIN_FPU_FLOOR_W_S:
       return {{"val", f32}};
     case INTRIN_MMI_PLZCW:
       return {{"val", u64}};
     case INTRIN_MMI_PABSH: case INTRIN_MMI_PABSW: case INTRIN_MMI_PEXT5: case INTRIN_MMI_PPAC5:
     case INTRIN_MMI_PEXEH: case INTRIN_MMI_PEXEW: case INTRIN_MMI_PEXCH: case INTRIN_MMI_PEXCW:
-    case INTRIN_MMI_PREVH: case INTRIN_MMI_PROT3W: case INTRIN_MMI_PCPYH: case INTRIN_MMI_PMTHL:
+    case INTRIN_MMI_PREVH: case INTRIN_MMI_PROT3W: case INTRIN_MMI_PCPYH:
       return {{"src", u128}};
+    case INTRIN_MMI_PMTHL:
+      return {{"src", u128}, {"lo", u128}, {"hi", u128}};
+    case INTRIN_MMI_PMADDW: case INTRIN_MMI_PMADDUW: case INTRIN_MMI_PMADDH:
+    case INTRIN_MMI_PMSUBW: case INTRIN_MMI_PMSUBH:
+      return {{"a", u128}, {"b", u128}, {"lo", u128}, {"hi", u128}};
     case INTRIN_MMI_PSLLH: case INTRIN_MMI_PSRLH: case INTRIN_MMI_PSRAH:
     case INTRIN_MMI_PSLLW: case INTRIN_MMI_PSRLW: case INTRIN_MMI_PSRAW:
       return {{"src", u128}, {"sa", u32}};
@@ -625,15 +658,19 @@ std::vector<NameAndType> MipsArchitecture::GetIntrinsicInputs(uint32_t id) {
       return {{"x", u32}, {"y", u32}};
     case INTRIN_VFPU_SBN: case INTRIN_VFPU_WBN:
       return {{"x", f32}, {"exp", s32}};
+    case INTRIN_VFPU_APPLY_ST_PFX:
+      return {{"x", f32}, {"pfx", u32}, {"lane", u32}};
+    case INTRIN_VFPU_APPLY_D_PFX:
+      return {{"val", f32}, {"old", f32}, {"dpfx", u32}, {"lane", u32}};
     case INTRIN_MFC0: case INTRIN_MFDR:
       return {{"reg", u32}, {"sel", u32}};
     case INTRIN_MTC0: case INTRIN_MTDR:
       return {{"reg", u32}, {"sel", u32}, {"val", u32}};
-    case INTRIN_CFC0: case INTRIN_RDHWR: case INTRIN_VFPU_MFVC:
+    case INTRIN_CFC0: case INTRIN_RDHWR: case INTRIN_RDPGPR: case INTRIN_VFPU_MFVC:
       return {{"reg", u32}};
     case INTRIN_CTC0: case INTRIN_WRPGPR: case INTRIN_VFPU_MTVC:
       return {{"reg", u32}, {"val", u32}};
-    case INTRIN_MTIC: case INTRIN_RDPGPR: case INTRIN_SYNC: case INTRIN_ME2C:
+    case INTRIN_MTIC: case INTRIN_SYNC: case INTRIN_ME2C:
     case INTRIN_VU0_VCALLMS: case INTRIN_VU0_RINIT: case INTRIN_VU0_RXOR: case INTRIN_VFPU_RNDS:
       return {{"val", u32}};
     case INTRIN_CACHE: case INTRIN_PREF:
@@ -665,15 +702,16 @@ std::vector<Confidence<Ref<Type>>> MipsArchitecture::GetIntrinsicOutputs(uint32_
     case INTRIN_VFPU_F2H: case INTRIN_VFPU_I2UC: case INTRIN_VFPU_I2C: case INTRIN_VFPU_I2US: case INTRIN_VFPU_I2S:
     case INTRIN_VFPU_RNDI: case INTRIN_VFPU_MFVC:
       return {u32};
-    case INTRIN_FPU_ROUND_W_S: case INTRIN_FPU_TRUNC_W_S: case INTRIN_FPU_CEIL_W_S: case INTRIN_FPU_FLOOR_W_S:
+    case INTRIN_FPU_ROUND_W_S: case INTRIN_FPU_CEIL_W_S: case INTRIN_FPU_FLOOR_W_S:
     case INTRIN_VFPU_F2IN: case INTRIN_VFPU_F2IZ: case INTRIN_VFPU_F2IU: case INTRIN_VFPU_F2ID:
       return {s32};
-    case INTRIN_FPU_RSQRT_S: case INTRIN_FPU_MAX_S: case INTRIN_FPU_MIN_S:
+    case INTRIN_FPU_MAX_S: case INTRIN_FPU_MIN_S:
     case INTRIN_VU0_ITOF: case INTRIN_VU0_RNEXT: case INTRIN_VU0_RGET:
     case INTRIN_VFPU_RCP: case INTRIN_VFPU_RSQ: case INTRIN_VFPU_SIN: case INTRIN_VFPU_COS:
     case INTRIN_VFPU_ASIN: case INTRIN_VFPU_EXP2: case INTRIN_VFPU_LOG2:
     case INTRIN_VFPU_I2F: case INTRIN_VFPU_SBN: case INTRIN_VFPU_WBN: case INTRIN_VFPU_SBZ:
     case INTRIN_VFPU_LGB: case INTRIN_VFPU_SGN: case INTRIN_VFPU_SAT0: case INTRIN_VFPU_SAT1:
+    case INTRIN_VFPU_APPLY_ST_PFX: case INTRIN_VFPU_APPLY_D_PFX:
     case INTRIN_VFPU_RNDF1: case INTRIN_VFPU_RNDF2:
       return {f32};
     case INTRIN_VFPU_H2F:
@@ -942,6 +980,7 @@ void MipsArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysis
                   break;
                 }
               }
+              if (!endsBlock) return;
             }
 
             auto indIt = indirectBranches.find(loc);
@@ -1145,7 +1184,7 @@ void MipsArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysis
 
   if (maxSizeReached) context.SetMaxSizeReached(true);
 
-  auto fnCtx = build_mips_fn_context(m_profile, data, allBlocks, instrData);
+  auto fnCtx = build_mips_fn_context(m_profile, data, allBlocks, function->GetStart(), instrData);
   if (auto* raw = fnCtx.release(); !SetFunctionArchContext(context, raw)) {
     delete raw;
   }
@@ -1170,7 +1209,10 @@ bool MipsArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifter
   std::unique_ptr<MipsFnCtx> rebuiltCtx;
   const MipsFnCtx* fnCtx = GetFunctionArchContext(context);
   if (!fnCtx) {
-    rebuiltCtx = build_mips_fn_context(m_profile, data, blocks, lifterData);
+    uint64_t entryAddr = 0;
+    if (function->GetFunction()) entryAddr = function->GetFunction()->GetStart();
+    else if (!blocks.empty()) entryAddr = blocks[0]->GetStart();
+    rebuiltCtx = build_mips_fn_context(m_profile, data, blocks, entryAddr, lifterData);
     fnCtx = rebuiltCtx.get();
   }
   const LiftContext liftCtx{m_profile, fnCtx};
@@ -1244,9 +1286,10 @@ bool MipsArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifter
         const MipsInsn* delayPtr = nullptr;
         uint64_t delayAddr = addr + 4;
         if (delayAddr + 4 <= blkEnd && off + 8 <= blkBytesLen) {
-          if (decode_mips(m_profile, read_u32_le(opcode + 4), delayAddr, delayInsn)) {
-            delayPtr = &delayInsn;
+          if (!decode_mips(m_profile, read_u32_le(opcode + 4), delayAddr, delayInsn)) {
+            delayInsn.op = MipsOp::Invalid;
           }
+          delayPtr = &delayInsn;
           groupLen = 8;
         }
         status = lift_mips_branch_with_delay(liftCtx, insn, addr, delayPtr, delayAddr, *function);
@@ -1288,8 +1331,12 @@ bool MipsArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifter
             (function->HasIndirectBranches() ||
              (function->GetFunction() && !function->GetFunction()->CanReturn().GetValue()))) {
           const size_t asz = platform->GetAddressSize();
-          last.Replace(function->SetRegister(asz, LLIL_TEMP(0), last.GetDestExpr().exprIndex));
-          function->AddInstruction(function->Jump(function->Register(asz, LLIL_TEMP(0)), last));
+          auto destExpr = last.GetDestExpr();
+          const size_t dstSize = destExpr.size ? destExpr.size : asz;
+          last.Replace(function->SetRegister(dstSize, kBranchTemp, destExpr.exprIndex));
+          ExprId jmpDst = (dstSize == asz) ? function->Register(asz, kBranchTemp)
+                                           : function->LowPart(asz, function->Register(dstSize, kBranchTemp));
+          function->AddInstruction(function->Jump(jmpDst, last));
         }
       }
 
@@ -1343,11 +1390,15 @@ bool MipsArchitecture::ConvertToNop(uint8_t* data, uint64_t, size_t len) {
 bool MipsArchitecture::IsNeverBranchPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) {
   if (len < 4) return false;
   MipsInsn insn;
-  return decode_mips(m_profile, read_u32_le(data), addr, insn) && insn.branch_kind == BranchKind::Conditional;
+  // Never-branch on branch-likely cannot just NOP 4 bytes because the delay slot would execute instead of nullifying!
+  return decode_mips(m_profile, read_u32_le(data), addr, insn) && insn.branch_kind == BranchKind::Conditional &&
+         !insn.branch_likely;
 }
 
 bool MipsArchitecture::IsAlwaysBranchPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) {
-  return IsNeverBranchPatchAvailable(data, addr, len);
+  if (len < 4) return false;
+  MipsInsn insn;
+  return decode_mips(m_profile, read_u32_le(data), addr, insn) && insn.branch_kind == BranchKind::Conditional;
 }
 
 bool MipsArchitecture::IsInvertBranchPatchAvailable(const uint8_t* data, uint64_t addr, size_t len) {
@@ -1364,6 +1415,7 @@ bool MipsArchitecture::IsInvertBranchPatchAvailable(const uint8_t* data, uint64_
     case MipsOp::Bc0f: case MipsOp::Bc0t: case MipsOp::Bc0fl: case MipsOp::Bc0tl:
     case MipsOp::Bc1f: case MipsOp::Bc1t: case MipsOp::Bc1fl: case MipsOp::Bc1tl:
     case MipsOp::Bc2f: case MipsOp::Bc2t: case MipsOp::Bc2fl: case MipsOp::Bc2tl:
+    case MipsOp::VfpuOp:
       return true;
     default:
       return false;
@@ -1408,8 +1460,19 @@ bool MipsArchitecture::InvertBranch(uint8_t* data, uint64_t addr, size_t len) {
 
 bool MipsArchitecture::SkipAndReturnValue(uint8_t* data, uint64_t addr, size_t len, uint64_t value) {
   if (!IsSkipAndReturnValuePatchAvailable(data, addr, len)) return false;
-  // addiu $v0, $zero, imm16
-  write_u32_le(data, 0x24020000u | static_cast<uint32_t>(value & 0xFFFFu));
+  const int64_t sval = static_cast<int64_t>(value);
+  uint32_t patched = 0;
+  if (sval >= -32768 && sval <= 32767) {
+    // addiu $v0, $zero, simm16
+    patched = 0x24020000u | static_cast<uint32_t>(sval & 0xFFFF);
+  } else if (value <= 0xFFFFu) {
+    // ori $v0, $zero, uimm16
+    patched = 0x34020000u | static_cast<uint32_t>(value & 0xFFFFu);
+  } else {
+    return false;
+  }
+  write_u32_le(data, patched);
+  if (len >= 8) write_u32_le(data + 4, 0u);
   return true;
 }
 

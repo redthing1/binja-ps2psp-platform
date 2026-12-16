@@ -115,7 +115,7 @@ std::array<uint32_t, 16> vfpu_mtx_regs(uint8_t reg7, VfpuSize sz);
 
 std::string vfpu_vec_name(uint8_t reg7, VfpuSize sz);
 std::string vfpu_mtx_name(uint8_t reg7, VfpuSize sz);
-const char* vfpu_ctrl_name(uint8_t ctrl);
+std::string vfpu_ctrl_name(uint8_t ctrl);
 const char* vfpu_size_suffix(VfpuSize sz);
 
 // Half-precision (IEEE 754 binary16) to float32 conversion for vfim.s.

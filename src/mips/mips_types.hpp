@@ -134,9 +134,7 @@ enum MipsIntrinsic : uint32_t {
   INTRIN_WSBH,
   INTRIN_WSBW,
   INTRIN_BITREV,
-  INTRIN_FPU_RSQRT_S,
   INTRIN_FPU_ROUND_W_S,
-  INTRIN_FPU_TRUNC_W_S,
   INTRIN_FPU_CEIL_W_S,
   INTRIN_FPU_FLOOR_W_S,
   INTRIN_FPU_MAX_S,
@@ -259,6 +257,8 @@ enum MipsIntrinsic : uint32_t {
   INTRIN_VFPU_SGN,
   INTRIN_VFPU_SAT0,
   INTRIN_VFPU_SAT1,
+  INTRIN_VFPU_APPLY_ST_PFX,
+  INTRIN_VFPU_APPLY_D_PFX,
 
   // Memory / side-effecting (MemoryIntrinsicClass) intrinsics start here
   INTRIN_MEMORY_FIRST,

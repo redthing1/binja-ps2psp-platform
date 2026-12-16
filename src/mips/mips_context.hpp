@@ -8,6 +8,14 @@
 
 namespace ps2psp::mips {
 
+// Dedicated LLIL temporary register indices strictly disjoint from all per-instruction temps:
+//   mips_lift / mips_r5900_cop use LLIL_TEMP(0..15)
+//   vfpu_lift uses LLIL_TEMP(0..51)
+//   kDiscardTemp = LLIL_TEMP(55) (discarded intrinsic output when rt/rd == $zero)
+//   kBranchTemp  = LLIL_TEMP(60) (preserved across branch/jump/return delay slots)
+constexpr uint32_t kDiscardTemp = LLIL_TEMP(55);
+constexpr uint32_t kBranchTemp = LLIL_TEMP(60);
+
 // Active PSP VFPU prefix state at an instruction address (populated in Phase 3)
 struct VfpuPrefixState {
   static constexpr uint32_t kDefaultST = 0x000E4;
@@ -85,6 +93,6 @@ bool lift_allegrex_vfpu(const LiftContext& ctx, const MipsInsn& insn, uint64_t a
 
 void analyze_vfpu_prefixes(BinaryNinja::BinaryView* view,
                            const std::vector<BinaryNinja::Ref<BinaryNinja::BasicBlock>>& blocks,
-                           MipsFnCtx& fn_ctx);
+                           uint64_t entry_addr, MipsFnCtx& fn_ctx);
 
 }  // namespace ps2psp::mips
