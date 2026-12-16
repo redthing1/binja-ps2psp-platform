@@ -1,0 +1,95 @@
+cmake_minimum_required(VERSION 3.20)
+project(binja_ps2psp_platform VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
+option(PS2PSP_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+find_path(BN_API_PATH NAMES binaryninjaapi.h HINTS "$ENV{BN_API_PATH}" REQUIRED)
+find_package(ZLIB REQUIRED)
+
+set(HEADLESS ON CACHE BOOL "Build without Binary Ninja UI support")
+add_subdirectory("${BN_API_PATH}" "${CMAKE_BINARY_DIR}/api" EXCLUDE_FROM_ALL)
+get_target_property(_bn_api_incs binaryninjaapi INTERFACE_INCLUDE_DIRECTORIES)
+if(_bn_api_incs)
+  set_target_properties(binaryninjaapi PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_bn_api_incs}")
+endif()
+
+add_library(ps2psp_backend STATIC
+  src/mips/mips_decode.cpp
+  src/mips/mips_disasm.cpp
+  src/mips/mips_lift.cpp
+  src/mips/mips_arch.cpp
+  src/mips/mips_ext_stubs.cpp
+)
+target_include_directories(ps2psp_backend PUBLIC src)
+target_link_libraries(ps2psp_backend PUBLIC binaryninjaapi ZLIB::ZLIB)
+set_target_properties(ps2psp_backend PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+)
+if(MSVC)
+  target_compile_options(ps2psp_backend PRIVATE /W4 /WX)
+else()
+  target_compile_options(ps2psp_backend PRIVATE -Wall -Wextra -Werror)
+endif()
+
+if(PS2PSP_SANITIZE)
+  if(MSVC)
+    target_compile_options(ps2psp_backend PRIVATE /fsanitize=address)
+  else()
+    target_compile_options(ps2psp_backend PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(ps2psp_backend PUBLIC -fsanitize=address,undefined)
+  endif()
+endif()
+
+add_library(binja_ps2psp_platform SHARED src/plugin.cpp)
+target_link_libraries(binja_ps2psp_platform PRIVATE ps2psp_backend)
+if(MSVC)
+  target_compile_options(binja_ps2psp_platform PRIVATE /W4 /WX)
+else()
+  target_compile_options(binja_ps2psp_platform PRIVATE -Wall -Wextra -Werror)
+endif()
+set_target_properties(binja_ps2psp_platform PROPERTIES
+  PREFIX ""
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+)
+bn_install_plugin(binja_ps2psp_platform)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(ps2psp_platform_test
+    test/test_main.cpp
+    test/test_mips_decode_lift.cpp
+    src/plugin.cpp
+  )
+  target_include_directories(ps2psp_platform_test PRIVATE test)
+  target_link_libraries(ps2psp_platform_test PRIVATE ps2psp_backend)
+  if(MSVC)
+    target_compile_options(ps2psp_platform_test PRIVATE /W4 /WX)
+  else()
+    target_compile_options(ps2psp_platform_test PRIVATE -Wall -Wextra -Werror)
+  endif()
+  set_target_properties(ps2psp_platform_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
+  )
+  get_filename_component(bn_runtime_dir "${CORE_LIBRARY}" DIRECTORY)
+  add_test(NAME ps2psp_platform COMMAND ps2psp_platform_test "${bn_runtime_dir}/plugins")
+endif()
+
+find_program(CLANG_FORMAT NAMES clang-format clang-format-23 clang-format-22 clang-format-21)
+if(CLANG_FORMAT)
+  file(GLOB_RECURSE format_sources CONFIGURE_DEPENDS src/*.cpp src/*.hpp test/*.cpp test/*.hpp)
+  add_custom_target(binja_ps2psp_platform-format
+    COMMAND "${CLANG_FORMAT}" -i ${format_sources}
+    VERBATIM
+  )
+endif()
