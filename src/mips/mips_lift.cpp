@@ -93,6 +93,11 @@ ExprId branch_cond_expr(MipsProfile profile, const MipsInsn& insn, LowLevelILFun
     case MipsOp::Bc2t:
     case MipsOp::Bc2tl:
       return il.Flag(FLAG_CP2_COND);
+    case MipsOp::VfpuOp: {
+      // PSP Allegrex bvf/bvt/bvfl/bvtl: insn.cond = CC bit 0..5 (6/7 always 0), insn.sel = 0(false)/1(true).
+      ExprId bit = (insn.cond < 6) ? il.Flag(FLAG_VFPU_CC0 + insn.cond) : il.Const(0, 0);
+      return (insn.sel & 1u) ? bit : il.Not(0, bit);
+    }
     default:
       return il.Const(0, 1);
   }
