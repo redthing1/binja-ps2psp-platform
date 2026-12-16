@@ -1,5 +1,11 @@
+#include "abi/ps2_cc.hpp"
+#include "abi/psp_cc.hpp"
 #include "binaryninjaapi.h"
 #include "mips/mips_arch.hpp"
+#include "platform/ps2_ee.hpp"
+#include "platform/ps2_iop.hpp"
+#include "platform/ps2_vu.hpp"
+#include "platform/psp.hpp"
 #include "vu/vu_arch.hpp"
 
 using namespace BinaryNinja;
@@ -14,6 +20,7 @@ BINARYNINJAPLUGIN void CorePluginDependencies() {
 }
 
 BINARYNINJAPLUGIN bool CorePluginInit() {
+  // 1. Register architectures
   auto* iop = new ps2psp::mips::MipsArchitecture(ps2psp::mips::MipsProfile::R3000A);
   auto* ee = new ps2psp::mips::MipsArchitecture(ps2psp::mips::MipsProfile::R5900);
   auto* psp = new ps2psp::mips::MipsArchitecture(ps2psp::mips::MipsProfile::Allegrex);
@@ -23,6 +30,20 @@ BINARYNINJAPLUGIN bool CorePluginInit() {
   Architecture::Register(ee);
   Architecture::Register(psp);
   Architecture::Register(vu);
+
+  // 2. Register calling conventions on architectures
+  ps2psp::abi::register_ps2_calling_conventions(ee, iop, vu);
+  ps2psp::abi::register_psp_calling_conventions(psp);
+
+  // 3. Register platforms and programmatic TypeLibraries
+  auto ee_plat = ps2psp::platform::register_ps2_ee_platform(ee);
+  ps2psp::platform::register_ps2_iop_platform(iop);
+  auto [vu0_plat, vu1_plat] = ps2psp::platform::register_ps2_vu_platforms(vu);
+  ps2psp::platform::register_psp_platform(psp);
+
+  if (ee_plat && vu0_plat && vu1_plat) {
+    ee_plat->AddRelatedPlatform(vu, vu1_plat);
+  }
 
   return true;
 }

@@ -34,6 +34,17 @@ add_library(ps2psp_backend STATIC
   src/vu/vu_disasm.cpp
   src/vu/vu_lift.cpp
   src/vu/vu_arch.cpp
+  src/data/ps2_ee_syscalls.cpp
+  src/data/ps2_iop_ordinals.cpp
+  src/data/psp_nids.cpp
+  src/data/mmio_tables.cpp
+  src/abi/ps2_cc.cpp
+  src/abi/psp_cc.cpp
+  src/platform/clang_target.cpp
+  src/platform/ps2_ee.cpp
+  src/platform/ps2_iop.cpp
+  src/platform/ps2_vu.cpp
+  src/platform/psp.cpp
 )
 target_include_directories(ps2psp_backend PUBLIC src)
 target_link_libraries(ps2psp_backend PUBLIC binaryninjaapi ZLIB::ZLIB)
@@ -78,6 +89,7 @@ if(BUILD_TESTING)
     test/test_mips_decode_lift.cpp
     test/test_vu_vliw.cpp
     test/test_vfpu_context.cpp
+    test/test_abi_syscalls.cpp
     src/plugin.cpp
   )
   target_include_directories(ps2psp_platform_test PRIVATE test)
