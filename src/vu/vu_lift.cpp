@@ -1,7 +1,5 @@
-#include <array>
-#include <cstring>
-
 #include "lowlevelilinstruction.h"
+#include "util.hpp"
 #include "vu/vu_types.hpp"
 
 using namespace BinaryNinja;
@@ -113,39 +111,49 @@ int lane_count(uint8_t dest) {
   return c;
 }
 
-BNLowLevelILLabel* safe_label_for_addr(LowLevelILFunction& il, uint64_t target) {
-  Ref<Architecture> arch = il.GetArchitecture();
-  return arch ? il.GetLabelForAddress(arch, target) : nullptr;
-}
-
-void safe_set_cur_addr(LowLevelILFunction& il, uint64_t addr) {
-  if (Ref<Architecture> arch = il.GetArchitecture()) {
-    il.SetCurrentAddress(arch, addr);
-  }
-}
-
-void emit_jump_to_target(LowLevelILFunction& il, uint64_t target) {
-  BNLowLevelILLabel* existing = safe_label_for_addr(il, target);
-  if (existing) {
-    il.AddInstruction(il.Goto(*existing));
-  } else {
-    il.AddInstruction(il.Jump(il.ConstPointer(4, target)));
-  }
-}
-
 bool vu_upper_is_fmac(VuUpperOp op) {
   switch (op) {
-    case VuUpperOp::Add: case VuUpperOp::AddBc: case VuUpperOp::AddI: case VuUpperOp::AddQ:
-    case VuUpperOp::Sub: case VuUpperOp::SubBc: case VuUpperOp::SubI: case VuUpperOp::SubQ:
-    case VuUpperOp::Mul: case VuUpperOp::MulBc: case VuUpperOp::MulI: case VuUpperOp::MulQ:
-    case VuUpperOp::Madd: case VuUpperOp::MaddBc: case VuUpperOp::MaddI: case VuUpperOp::MaddQ:
-    case VuUpperOp::Msub: case VuUpperOp::MsubBc: case VuUpperOp::MsubI: case VuUpperOp::MsubQ:
+    case VuUpperOp::Add:
+    case VuUpperOp::AddBc:
+    case VuUpperOp::AddI:
+    case VuUpperOp::AddQ:
+    case VuUpperOp::Sub:
+    case VuUpperOp::SubBc:
+    case VuUpperOp::SubI:
+    case VuUpperOp::SubQ:
+    case VuUpperOp::Mul:
+    case VuUpperOp::MulBc:
+    case VuUpperOp::MulI:
+    case VuUpperOp::MulQ:
+    case VuUpperOp::Madd:
+    case VuUpperOp::MaddBc:
+    case VuUpperOp::MaddI:
+    case VuUpperOp::MaddQ:
+    case VuUpperOp::Msub:
+    case VuUpperOp::MsubBc:
+    case VuUpperOp::MsubI:
+    case VuUpperOp::MsubQ:
     case VuUpperOp::Opmsub:
-    case VuUpperOp::Adda: case VuUpperOp::AddaBc: case VuUpperOp::AddaI: case VuUpperOp::AddaQ:
-    case VuUpperOp::Suba: case VuUpperOp::SubaBc: case VuUpperOp::SubaI: case VuUpperOp::SubaQ:
-    case VuUpperOp::Mula: case VuUpperOp::MulaBc: case VuUpperOp::MulaI: case VuUpperOp::MulaQ:
-    case VuUpperOp::Madda: case VuUpperOp::MaddaBc: case VuUpperOp::MaddaI: case VuUpperOp::MaddaQ:
-    case VuUpperOp::Msuba: case VuUpperOp::MsubaBc: case VuUpperOp::MsubaI: case VuUpperOp::MsubaQ:
+    case VuUpperOp::Adda:
+    case VuUpperOp::AddaBc:
+    case VuUpperOp::AddaI:
+    case VuUpperOp::AddaQ:
+    case VuUpperOp::Suba:
+    case VuUpperOp::SubaBc:
+    case VuUpperOp::SubaI:
+    case VuUpperOp::SubaQ:
+    case VuUpperOp::Mula:
+    case VuUpperOp::MulaBc:
+    case VuUpperOp::MulaI:
+    case VuUpperOp::MulaQ:
+    case VuUpperOp::Madda:
+    case VuUpperOp::MaddaBc:
+    case VuUpperOp::MaddaI:
+    case VuUpperOp::MaddaQ:
+    case VuUpperOp::Msuba:
+    case VuUpperOp::MsubaBc:
+    case VuUpperOp::MsubaI:
+    case VuUpperOp::MsubaQ:
     case VuUpperOp::Opmula:
       return true;
     default:
@@ -155,8 +163,13 @@ bool vu_upper_is_fmac(VuUpperOp op) {
 
 bool vu_upper_is_bc(VuUpperOp op) {
   switch (op) {
-    case VuUpperOp::AddBc: case VuUpperOp::SubBc: case VuUpperOp::MulBc:
-    case VuUpperOp::MaddBc: case VuUpperOp::MsubBc: case VuUpperOp::MaxBc: case VuUpperOp::MiniBc:
+    case VuUpperOp::AddBc:
+    case VuUpperOp::SubBc:
+    case VuUpperOp::MulBc:
+    case VuUpperOp::MaddBc:
+    case VuUpperOp::MsubBc:
+    case VuUpperOp::MaxBc:
+    case VuUpperOp::MiniBc:
       return true;
     default:
       return false;
@@ -165,10 +178,18 @@ bool vu_upper_is_bc(VuUpperOp op) {
 
 bool vu_upper_reads_i(VuUpperOp op) {
   switch (op) {
-    case VuUpperOp::AddI: case VuUpperOp::SubI: case VuUpperOp::MulI:
-    case VuUpperOp::MaddI: case VuUpperOp::MsubI: case VuUpperOp::MaxI: case VuUpperOp::MiniI:
-    case VuUpperOp::AddaI: case VuUpperOp::SubaI: case VuUpperOp::MulaI:
-    case VuUpperOp::MaddaI: case VuUpperOp::MsubaI:
+    case VuUpperOp::AddI:
+    case VuUpperOp::SubI:
+    case VuUpperOp::MulI:
+    case VuUpperOp::MaddI:
+    case VuUpperOp::MsubI:
+    case VuUpperOp::MaxI:
+    case VuUpperOp::MiniI:
+    case VuUpperOp::AddaI:
+    case VuUpperOp::SubaI:
+    case VuUpperOp::MulaI:
+    case VuUpperOp::MaddaI:
+    case VuUpperOp::MsubaI:
       return true;
     default:
       return false;
@@ -177,49 +198,17 @@ bool vu_upper_reads_i(VuUpperOp op) {
 
 bool vu_upper_reads_q(VuUpperOp op) {
   switch (op) {
-    case VuUpperOp::AddQ: case VuUpperOp::SubQ: case VuUpperOp::MulQ:
-    case VuUpperOp::MaddQ: case VuUpperOp::MsubQ:
-    case VuUpperOp::AddaQ: case VuUpperOp::SubaQ: case VuUpperOp::MulaQ:
-    case VuUpperOp::MaddaQ: case VuUpperOp::MsubaQ:
+    case VuUpperOp::AddQ:
+    case VuUpperOp::SubQ:
+    case VuUpperOp::MulQ:
+    case VuUpperOp::MaddQ:
+    case VuUpperOp::MsubQ:
+    case VuUpperOp::AddaQ:
+    case VuUpperOp::SubaQ:
+    case VuUpperOp::MulaQ:
+    case VuUpperOp::MaddaQ:
+    case VuUpperOp::MsubaQ:
       return true;
-    default:
-      return false;
-  }
-}
-
-bool vu_upper_reads_vf(const VuUpperInsn& u, uint8_t vf) {
-  if (vf == 0 || u.op == VuUpperOp::Nop || u.op == VuUpperOp::Invalid) return false;
-  if (u.fs == vf) return true;
-  switch (u.op) {
-    case VuUpperOp::Add: case VuUpperOp::AddBc: case VuUpperOp::Sub: case VuUpperOp::SubBc:
-    case VuUpperOp::Mul: case VuUpperOp::MulBc: case VuUpperOp::Madd: case VuUpperOp::MaddBc:
-    case VuUpperOp::Msub: case VuUpperOp::MsubBc: case VuUpperOp::Max: case VuUpperOp::MaxBc:
-    case VuUpperOp::Mini: case VuUpperOp::MiniBc: case VuUpperOp::Opmsub: case VuUpperOp::Opmula:
-    case VuUpperOp::Adda: case VuUpperOp::AddaBc: case VuUpperOp::Suba: case VuUpperOp::SubaBc:
-    case VuUpperOp::Mula: case VuUpperOp::MulaBc: case VuUpperOp::Madda: case VuUpperOp::MaddaBc:
-    case VuUpperOp::Msuba: case VuUpperOp::MsubaBc: case VuUpperOp::Clipw:
-      return u.ft == vf;
-    default:
-      return false;
-  }
-}
-
-bool vu_lower_reads_vf(const VuLowerInsn& l, uint8_t vf) {
-  if (vf == 0) return false;
-  switch (l.op) {
-    case VuLowerOp::Move: case VuLowerOp::Mr32: case VuLowerOp::Mtir:
-    case VuLowerOp::Sq: case VuLowerOp::Sqi: case VuLowerOp::Sqd:
-    case VuLowerOp::Rinit: case VuLowerOp::Rxor:
-    case VuLowerOp::Esadd: case VuLowerOp::Ersadd: case VuLowerOp::Eleng: case VuLowerOp::Erleng:
-    case VuLowerOp::Eatanxy: case VuLowerOp::Eatanxz: case VuLowerOp::Esum:
-    case VuLowerOp::Esqrt: case VuLowerOp::Ersqrt: case VuLowerOp::Ercpr:
-    case VuLowerOp::Esin: case VuLowerOp::Eatan: case VuLowerOp::Eexp:
-      return l.is == vf;
-    case VuLowerOp::Div:
-    case VuLowerOp::Rsqrt:
-      return l.is == vf || l.it == vf;
-    case VuLowerOp::Sqrt:
-      return l.it == vf;
     default:
       return false;
   }
@@ -229,61 +218,99 @@ bool vu_lower_reads_clip(VuLowerOp op) {
   return op == VuLowerOp::Fcand || op == VuLowerOp::Fceq || op == VuLowerOp::Fcor || op == VuLowerOp::Fcget;
 }
 
-bool vu_lower_reads_mac(VuLowerOp op) {
-  return op == VuLowerOp::Fmand || op == VuLowerOp::Fmor || op == VuLowerOp::Fmeq;
-}
-
-bool vu_lower_reads_status(VuLowerOp op) {
-  return op == VuLowerOp::Fsand || op == VuLowerOp::Fsor || op == VuLowerOp::Fseq || op == VuLowerOp::Fsset;
-}
-
 ExprId eval_upper_lane(const VuUpperInsn& u, uint8_t l, LowLevelILFunction& il) {
   switch (u.op) {
-    case VuUpperOp::Add: case VuUpperOp::Adda: return il.FloatAdd(4, read_vf(il, u.fs, l), read_vf(il, u.ft, l));
-    case VuUpperOp::AddBc: case VuUpperOp::AddaBc: return il.FloatAdd(4, read_vf(il, u.fs, l), read_vf(il, u.ft, u.bc));
-    case VuUpperOp::AddI: case VuUpperOp::AddaI: return il.FloatAdd(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I));
-    case VuUpperOp::AddQ: case VuUpperOp::AddaQ: return il.FloatAdd(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q));
+    case VuUpperOp::Add:
+    case VuUpperOp::Adda:
+      return il.FloatAdd(4, read_vf(il, u.fs, l), read_vf(il, u.ft, l));
+    case VuUpperOp::AddBc:
+    case VuUpperOp::AddaBc:
+      return il.FloatAdd(4, read_vf(il, u.fs, l), read_vf(il, u.ft, u.bc));
+    case VuUpperOp::AddI:
+    case VuUpperOp::AddaI:
+      return il.FloatAdd(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I));
+    case VuUpperOp::AddQ:
+    case VuUpperOp::AddaQ:
+      return il.FloatAdd(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q));
 
-    case VuUpperOp::Sub: case VuUpperOp::Suba: return il.FloatSub(4, read_vf(il, u.fs, l), read_vf(il, u.ft, l));
-    case VuUpperOp::SubBc: case VuUpperOp::SubaBc: return il.FloatSub(4, read_vf(il, u.fs, l), read_vf(il, u.ft, u.bc));
-    case VuUpperOp::SubI: case VuUpperOp::SubaI: return il.FloatSub(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I));
-    case VuUpperOp::SubQ: case VuUpperOp::SubaQ: return il.FloatSub(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q));
+    case VuUpperOp::Sub:
+    case VuUpperOp::Suba:
+      return il.FloatSub(4, read_vf(il, u.fs, l), read_vf(il, u.ft, l));
+    case VuUpperOp::SubBc:
+    case VuUpperOp::SubaBc:
+      return il.FloatSub(4, read_vf(il, u.fs, l), read_vf(il, u.ft, u.bc));
+    case VuUpperOp::SubI:
+    case VuUpperOp::SubaI:
+      return il.FloatSub(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I));
+    case VuUpperOp::SubQ:
+    case VuUpperOp::SubaQ:
+      return il.FloatSub(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q));
 
-    case VuUpperOp::Mul: case VuUpperOp::Mula: return il.FloatMult(4, read_vf(il, u.fs, l), read_vf(il, u.ft, l));
-    case VuUpperOp::MulBc: case VuUpperOp::MulaBc: return il.FloatMult(4, read_vf(il, u.fs, l), read_vf(il, u.ft, u.bc));
-    case VuUpperOp::MulI: case VuUpperOp::MulaI: return il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I));
-    case VuUpperOp::MulQ: case VuUpperOp::MulaQ: return il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q));
+    case VuUpperOp::Mul:
+    case VuUpperOp::Mula:
+      return il.FloatMult(4, read_vf(il, u.fs, l), read_vf(il, u.ft, l));
+    case VuUpperOp::MulBc:
+    case VuUpperOp::MulaBc:
+      return il.FloatMult(4, read_vf(il, u.fs, l), read_vf(il, u.ft, u.bc));
+    case VuUpperOp::MulI:
+    case VuUpperOp::MulaI:
+      return il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I));
+    case VuUpperOp::MulQ:
+    case VuUpperOp::MulaQ:
+      return il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q));
 
-    case VuUpperOp::Madd: case VuUpperOp::Madda:
+    case VuUpperOp::Madd:
+    case VuUpperOp::Madda:
       return il.FloatAdd(4, il.Register(4, acc_reg(l)), il.FloatMult(4, read_vf(il, u.fs, l), read_vf(il, u.ft, l)));
-    case VuUpperOp::MaddBc: case VuUpperOp::MaddaBc:
+    case VuUpperOp::MaddBc:
+    case VuUpperOp::MaddaBc:
       return il.FloatAdd(4, il.Register(4, acc_reg(l)), il.FloatMult(4, read_vf(il, u.fs, l), read_vf(il, u.ft, u.bc)));
-    case VuUpperOp::MaddI: case VuUpperOp::MaddaI:
-      return il.FloatAdd(4, il.Register(4, acc_reg(l)), il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I)));
-    case VuUpperOp::MaddQ: case VuUpperOp::MaddaQ:
-      return il.FloatAdd(4, il.Register(4, acc_reg(l)), il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q)));
+    case VuUpperOp::MaddI:
+    case VuUpperOp::MaddaI:
+      return il.FloatAdd(4, il.Register(4, acc_reg(l)),
+                         il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I)));
+    case VuUpperOp::MaddQ:
+    case VuUpperOp::MaddaQ:
+      return il.FloatAdd(4, il.Register(4, acc_reg(l)),
+                         il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q)));
 
-    case VuUpperOp::Msub: case VuUpperOp::Msuba:
+    case VuUpperOp::Msub:
+    case VuUpperOp::Msuba:
       return il.FloatSub(4, il.Register(4, acc_reg(l)), il.FloatMult(4, read_vf(il, u.fs, l), read_vf(il, u.ft, l)));
-    case VuUpperOp::MsubBc: case VuUpperOp::MsubaBc:
+    case VuUpperOp::MsubBc:
+    case VuUpperOp::MsubaBc:
       return il.FloatSub(4, il.Register(4, acc_reg(l)), il.FloatMult(4, read_vf(il, u.fs, l), read_vf(il, u.ft, u.bc)));
-    case VuUpperOp::MsubI: case VuUpperOp::MsubaI:
-      return il.FloatSub(4, il.Register(4, acc_reg(l)), il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I)));
-    case VuUpperOp::MsubQ: case VuUpperOp::MsubaQ:
-      return il.FloatSub(4, il.Register(4, acc_reg(l)), il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q)));
+    case VuUpperOp::MsubI:
+    case VuUpperOp::MsubaI:
+      return il.FloatSub(4, il.Register(4, acc_reg(l)),
+                         il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_I)));
+    case VuUpperOp::MsubQ:
+    case VuUpperOp::MsubaQ:
+      return il.FloatSub(4, il.Register(4, acc_reg(l)),
+                         il.FloatMult(4, read_vf(il, u.fs, l), il.Register(4, VU_REG_Q)));
 
-    case VuUpperOp::Abs: return il.FloatAbs(4, read_vf(il, u.fs, l));
+    case VuUpperOp::Abs:
+      return il.FloatAbs(4, read_vf(il, u.fs, l));
 
-    case VuUpperOp::Itof0: return il.IntToFloat(4, read_vf(il, u.fs, l));
-    case VuUpperOp::Itof4: return il.FloatMult(4, il.IntToFloat(4, read_vf(il, u.fs, l)), il.FloatConstSingle(1.0f / 16.0f));
-    case VuUpperOp::Itof12: return il.FloatMult(4, il.IntToFloat(4, read_vf(il, u.fs, l)), il.FloatConstSingle(1.0f / 4096.0f));
-    case VuUpperOp::Itof15: return il.FloatMult(4, il.IntToFloat(4, read_vf(il, u.fs, l)), il.FloatConstSingle(1.0f / 32768.0f));
+    case VuUpperOp::Itof0:
+      return il.IntToFloat(4, read_vf(il, u.fs, l));
+    case VuUpperOp::Itof4:
+      return il.FloatMult(4, il.IntToFloat(4, read_vf(il, u.fs, l)), il.FloatConstSingle(1.0f / 16.0f));
+    case VuUpperOp::Itof12:
+      return il.FloatMult(4, il.IntToFloat(4, read_vf(il, u.fs, l)), il.FloatConstSingle(1.0f / 4096.0f));
+    case VuUpperOp::Itof15:
+      return il.FloatMult(4, il.IntToFloat(4, read_vf(il, u.fs, l)), il.FloatConstSingle(1.0f / 32768.0f));
 
-    case VuUpperOp::Ftoi0: return il.FloatToInt(4, read_vf(il, u.fs, l));
-    case VuUpperOp::Ftoi4: return il.FloatToInt(4, il.FloatMult(4, read_vf(il, u.fs, l), il.FloatConstSingle(16.0f)));
-    case VuUpperOp::Ftoi12: return il.FloatToInt(4, il.FloatMult(4, read_vf(il, u.fs, l), il.FloatConstSingle(4096.0f)));
-    case VuUpperOp::Ftoi15: return il.FloatToInt(4, il.FloatMult(4, read_vf(il, u.fs, l), il.FloatConstSingle(32768.0f)));
-    default: return il.FloatConstSingle(0.0f);
+    case VuUpperOp::Ftoi0:
+      return il.FloatToInt(4, read_vf(il, u.fs, l));
+    case VuUpperOp::Ftoi4:
+      return il.FloatToInt(4, il.FloatMult(4, read_vf(il, u.fs, l), il.FloatConstSingle(16.0f)));
+    case VuUpperOp::Ftoi12:
+      return il.FloatToInt(4, il.FloatMult(4, read_vf(il, u.fs, l), il.FloatConstSingle(4096.0f)));
+    case VuUpperOp::Ftoi15:
+      return il.FloatToInt(4, il.FloatMult(4, read_vf(il, u.fs, l), il.FloatConstSingle(32768.0f)));
+    default:
+      return il.FloatConstSingle(0.0f);
   }
 }
 
@@ -322,23 +349,48 @@ UpperPlan analyze_upper_plan(const VuUpperInsn& u) {
     return plan;
   }
   switch (u.op) {
-    case VuUpperOp::Adda: case VuUpperOp::AddaBc: case VuUpperOp::AddaI: case VuUpperOp::AddaQ:
-    case VuUpperOp::Suba: case VuUpperOp::SubaBc: case VuUpperOp::SubaI: case VuUpperOp::SubaQ:
-    case VuUpperOp::Mula: case VuUpperOp::MulaBc: case VuUpperOp::MulaI: case VuUpperOp::MulaQ:
-    case VuUpperOp::Madda: case VuUpperOp::MaddaBc: case VuUpperOp::MaddaI: case VuUpperOp::MaddaQ:
-    case VuUpperOp::Msuba: case VuUpperOp::MsubaBc: case VuUpperOp::MsubaI: case VuUpperOp::MsubaQ:
+    case VuUpperOp::Adda:
+    case VuUpperOp::AddaBc:
+    case VuUpperOp::AddaI:
+    case VuUpperOp::AddaQ:
+    case VuUpperOp::Suba:
+    case VuUpperOp::SubaBc:
+    case VuUpperOp::SubaI:
+    case VuUpperOp::SubaQ:
+    case VuUpperOp::Mula:
+    case VuUpperOp::MulaBc:
+    case VuUpperOp::MulaI:
+    case VuUpperOp::MulaQ:
+    case VuUpperOp::Madda:
+    case VuUpperOp::MaddaBc:
+    case VuUpperOp::MaddaI:
+    case VuUpperOp::MaddaQ:
+    case VuUpperOp::Msuba:
+    case VuUpperOp::MsubaBc:
+    case VuUpperOp::MsubaI:
+    case VuUpperOp::MsubaQ:
       plan.writes_acc = true;
       plan.updates_mac = true;
       break;
     case VuUpperOp::Abs:
-    case VuUpperOp::Itof0: case VuUpperOp::Itof4: case VuUpperOp::Itof12: case VuUpperOp::Itof15:
-    case VuUpperOp::Ftoi0: case VuUpperOp::Ftoi4: case VuUpperOp::Ftoi12: case VuUpperOp::Ftoi15:
+    case VuUpperOp::Itof0:
+    case VuUpperOp::Itof4:
+    case VuUpperOp::Itof12:
+    case VuUpperOp::Itof15:
+    case VuUpperOp::Ftoi0:
+    case VuUpperOp::Ftoi4:
+    case VuUpperOp::Ftoi12:
+    case VuUpperOp::Ftoi15:
       plan.writes_vf = true;
       plan.dest_vf = u.ft;
       plan.updates_mac = false;
       break;
-    case VuUpperOp::Max: case VuUpperOp::MaxBc: case VuUpperOp::MaxI:
-    case VuUpperOp::Mini: case VuUpperOp::MiniBc: case VuUpperOp::MiniI:
+    case VuUpperOp::Max:
+    case VuUpperOp::MaxBc:
+    case VuUpperOp::MaxI:
+    case VuUpperOp::Mini:
+    case VuUpperOp::MiniBc:
+    case VuUpperOp::MiniI:
       plan.writes_vf = true;
       plan.dest_vf = u.fd;
       plan.updates_mac = false;
@@ -373,16 +425,14 @@ UpperPlan emit_or_stage_upper(const VuUpperInsn& u, bool track_mac, bool force_s
     return plan;
   }
 
-  const bool need_stage =
-      force_stage || (plan.updates_mac && track_mac) || upper_has_self_hazard(u, plan);
+  const bool need_stage = force_stage || (plan.updates_mac && track_mac) || upper_has_self_hazard(u, plan);
   plan.staged = need_stage;
 
   if (u.op == VuUpperOp::Clipw) {
     const uint32_t dst = need_stage ? kTempUpperRes : VU_REG_CLIP;
-    il.AddInstruction(il.Intrinsic(
-        {RegisterOrFlag::Register(dst)}, VU_INTRIN_CLIPW,
-        {il.Register(4, VU_REG_CLIP), read_vf(il, u.fs, 0), read_vf(il, u.fs, 1), read_vf(il, u.fs, 2),
-         read_vf(il, u.ft, 3)}));
+    il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(dst)}, VU_INTRIN_CLIPW,
+                                   {il.Register(4, VU_REG_CLIP), read_vf(il, u.fs, 0), read_vf(il, u.fs, 1),
+                                    read_vf(il, u.fs, 2), read_vf(il, u.ft, 3)}));
     return plan;
   }
 
@@ -400,9 +450,8 @@ UpperPlan emit_or_stage_upper(const VuUpperInsn& u, bool track_mac, bool force_s
 
   if (plan.dest_mask == 0) return plan;
 
-  const bool is_minmax =
-      (u.op == VuUpperOp::Max || u.op == VuUpperOp::MaxBc || u.op == VuUpperOp::MaxI ||
-       u.op == VuUpperOp::Mini || u.op == VuUpperOp::MiniBc || u.op == VuUpperOp::MiniI);
+  const bool is_minmax = (u.op == VuUpperOp::Max || u.op == VuUpperOp::MaxBc || u.op == VuUpperOp::MaxI ||
+                          u.op == VuUpperOp::Mini || u.op == VuUpperOp::MiniBc || u.op == VuUpperOp::MiniI);
   const bool is_max = (u.op == VuUpperOp::Max || u.op == VuUpperOp::MaxBc || u.op == VuUpperOp::MaxI);
 
   for (uint8_t l = 0; l < 4; ++l) {
@@ -412,7 +461,7 @@ UpperPlan emit_or_stage_upper(const VuUpperInsn& u, bool track_mac, bool force_s
       ExprId rhs = (u.op == VuUpperOp::Max || u.op == VuUpperOp::Mini)
                        ? read_vf(il, u.ft, l)
                        : ((u.op == VuUpperOp::MaxBc || u.op == VuUpperOp::MiniBc) ? read_vf(il, u.ft, u.bc)
-                                                                                   : il.Register(4, VU_REG_I));
+                                                                                  : il.Register(4, VU_REG_I));
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(dst)}, is_max ? VU_INTRIN_MAX : VU_INTRIN_MIN,
                                      {read_vf(il, u.fs, l), rhs}));
     } else {
@@ -482,8 +531,6 @@ struct LowerPlan {
   uint8_t post_vi = 0;
   uint8_t dest_mask = 0;
   uint32_t loi_bits = 0;
-  bool updates_div_status = false;
-  bool direct_done = false;
 };
 
 // Emit Lower directly (when `direct == true`) or stage into disjoint typed temps (when `direct == false`).
@@ -496,7 +543,6 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
     if (dst_vi == 0) return;
     if (direct) {
       il.AddInstruction(il.SetRegister(2, vi_reg(dst_vi), expr));
-      plan.direct_done = true;
     } else {
       il.AddInstruction(il.SetRegister(2, kTempLowerVi, expr));
       plan.kind = LowerCommitKind::ViDest;
@@ -529,7 +575,6 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
     case VuLowerOp::Loi:
       if (direct) {
         il.AddInstruction(il.SetRegister(4, VU_REG_I, il.FloatConstRaw(4, l.uimm)));
-        plan.direct_done = true;
       } else {
         plan.kind = LowerCommitKind::Loi;
         plan.loi_bits = l.uimm;
@@ -543,9 +588,7 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
           il.AddInstruction(il.SetRegister(4, direct ? vf_reg(l.it, i) : (kTempLowerVf + i), read_vf(il, l.is, i)));
         }
       }
-      if (direct) {
-        plan.direct_done = true;
-      } else {
+      if (!direct) {
         plan.kind = LowerCommitKind::VfDest;
         plan.dest_vf = l.it;
         plan.dest_mask = l.dest;
@@ -564,16 +607,13 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
               il.SetRegister(4, use_direct ? vf_reg(l.it, i) : (kTempLowerVf + i), read_vf(il, l.is, kSrc[i])));
         }
       }
-      if (use_direct) {
-        plan.direct_done = true;
-      } else if (direct) {
+      if (!use_direct && direct) {
         for (uint8_t i = 0; i < 4; ++i) {
           if (lane_enabled(l.dest, i)) {
             il.AddInstruction(il.SetRegister(4, vf_reg(l.it, i), il.Register(4, kTempLowerVf + i)));
           }
         }
-        plan.direct_done = true;
-      } else {
+      } else if (!direct) {
         plan.kind = LowerCommitKind::VfDest;
         plan.dest_vf = l.it;
         plan.dest_mask = l.dest;
@@ -589,7 +629,6 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
             il.AddInstruction(il.SetRegister(4, vf_reg(l.it, i), il.SignExtend(4, read_vi(il, l.is))));
           }
         }
-        plan.direct_done = true;
         return plan;
       }
       il.AddInstruction(il.SetRegister(4, kTempLowerF32, il.SignExtend(4, read_vi(il, l.is))));
@@ -599,9 +638,7 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
               il.SetRegister(4, direct ? vf_reg(l.it, i) : (kTempLowerVf + i), il.Register(4, kTempLowerF32)));
         }
       }
-      if (direct) {
-        plan.direct_done = true;
-      } else {
+      if (!direct) {
         plan.kind = LowerCommitKind::VfDest;
         plan.dest_vf = l.it;
         plan.dest_mask = l.dest;
@@ -615,28 +652,24 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
 
     case VuLowerOp::Lq: {
       if (waw_suppress_vf || l.it == 0 || l.dest == 0) return plan;
-      const int nlanes = lane_count(l.dest);
-      if (direct && nlanes == 1) {
+      if (direct && lane_count(l.dest) == 1) {
         for (uint8_t i = 0; i < 4; ++i) {
           if (lane_enabled(l.dest, i)) {
             ExprId a = vu_mem_lane_addr(il, vu_mem_addr_base(il, read_vi(il, l.is), l.simm, pkt_addr, fn_ctx), i);
             il.AddInstruction(il.SetRegister(4, vf_reg(l.it, i), il.Load(4, a)));
           }
         }
-        plan.direct_done = true;
         return plan;
       }
-      il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), l.simm, pkt_addr, fn_ctx)));
+      il.AddInstruction(
+          il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), l.simm, pkt_addr, fn_ctx)));
       for (uint8_t i = 0; i < 4; ++i) {
         if (lane_enabled(l.dest, i)) {
-          il.AddInstruction(il.SetRegister(
-              4, direct ? vf_reg(l.it, i) : (kTempLowerVf + i),
-              il.Load(4, vu_mem_lane_addr(il, il.Register(4, kTempLowerAddr), i))));
+          il.AddInstruction(il.SetRegister(4, direct ? vf_reg(l.it, i) : (kTempLowerVf + i),
+                                           il.Load(4, vu_mem_lane_addr(il, il.Register(4, kTempLowerAddr), i))));
         }
       }
-      if (direct) {
-        plan.direct_done = true;
-      } else {
+      if (!direct) {
         plan.kind = LowerCommitKind::VfDest;
         plan.dest_vf = l.it;
         plan.dest_mask = l.dest;
@@ -654,7 +687,6 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
                                                   : il.Sub(2, read_vi(il, base_vi), il.Const(2, 1));
         if (direct) {
           il.AddInstruction(il.SetRegister(2, vi_reg(base_vi), next_vi));
-          plan.direct_done = true;
         } else {
           il.AddInstruction(il.SetRegister(2, kTempLowerViPost, next_vi));
           plan.kind = LowerCommitKind::ViPostOnly;
@@ -667,30 +699,30 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
         ExprId dec_vi = il.Sub(2, read_vi(il, base_vi), il.Const(2, 1));
         if (direct) {
           il.AddInstruction(il.SetRegister(2, vi_reg(base_vi), dec_vi));
-          il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
+          il.AddInstruction(
+              il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
         } else {
           il.AddInstruction(il.SetRegister(2, kTempLowerViPost, dec_vi));
-          il.AddInstruction(
-              il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, il.Register(2, kTempLowerViPost), 0, pkt_addr, fn_ctx)));
+          il.AddInstruction(il.SetRegister(
+              4, kTempLowerAddr, vu_mem_addr_base(il, il.Register(2, kTempLowerViPost), 0, pkt_addr, fn_ctx)));
         }
       } else {
-        il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
+        il.AddInstruction(
+            il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
         if (!direct && base_vi != 0) {
           il.AddInstruction(il.SetRegister(2, kTempLowerViPost, il.Add(2, read_vi(il, base_vi), il.Const(2, 1))));
         }
       }
       for (uint8_t i = 0; i < 4; ++i) {
         if (lane_enabled(l.dest, i)) {
-          il.AddInstruction(il.SetRegister(
-              4, direct ? vf_reg(l.it, i) : (kTempLowerVf + i),
-              il.Load(4, vu_mem_lane_addr(il, il.Register(4, kTempLowerAddr), i))));
+          il.AddInstruction(il.SetRegister(4, direct ? vf_reg(l.it, i) : (kTempLowerVf + i),
+                                           il.Load(4, vu_mem_lane_addr(il, il.Register(4, kTempLowerAddr), i))));
         }
       }
       if (direct) {
         if (l.op == VuLowerOp::Lqi && base_vi != 0) {
           il.AddInstruction(il.SetRegister(2, vi_reg(base_vi), il.Add(2, read_vi(il, base_vi), il.Const(2, 1))));
         }
-        plan.direct_done = true;
       } else {
         plan.kind = LowerCommitKind::VfDestWithViPost;
         plan.dest_vf = l.it;
@@ -709,10 +741,10 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
             il.AddInstruction(il.Store(4, a, read_vf(il, l.is, i)));
           }
         }
-        plan.direct_done = true;
         return plan;
       }
-      il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.it), l.simm, pkt_addr, fn_ctx)));
+      il.AddInstruction(
+          il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.it), l.simm, pkt_addr, fn_ctx)));
       if (direct) {
         for (uint8_t i = 0; i < 4; ++i) {
           if (lane_enabled(l.dest, i)) {
@@ -720,7 +752,6 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
                 il.Store(4, vu_mem_lane_addr(il, il.Register(4, kTempLowerAddr), i), read_vf(il, l.is, i)));
           }
         }
-        plan.direct_done = true;
       } else {
         for (uint8_t i = 0; i < 4; ++i) {
           if (lane_enabled(l.dest, i)) {
@@ -741,18 +772,20 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
         if (direct) {
           il.AddInstruction(il.SetRegister(2, vi_reg(base_vi), dec_vi));
           if (l.dest != 0) {
-            il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
+            il.AddInstruction(
+                il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
           }
         } else {
           il.AddInstruction(il.SetRegister(2, kTempLowerViPost, dec_vi));
           if (l.dest != 0) {
-            il.AddInstruction(
-                il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, il.Register(2, kTempLowerViPost), 0, pkt_addr, fn_ctx)));
+            il.AddInstruction(il.SetRegister(
+                4, kTempLowerAddr, vu_mem_addr_base(il, il.Register(2, kTempLowerViPost), 0, pkt_addr, fn_ctx)));
           }
         }
       } else {
         if (l.dest != 0) {
-          il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
+          il.AddInstruction(
+              il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, base_vi), 0, pkt_addr, fn_ctx)));
         }
         if (!direct && base_vi != 0) {
           il.AddInstruction(il.SetRegister(2, kTempLowerViPost, il.Add(2, read_vi(il, base_vi), il.Const(2, 1))));
@@ -768,7 +801,6 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
         if (l.op == VuLowerOp::Sqi && base_vi != 0) {
           il.AddInstruction(il.SetRegister(2, vi_reg(base_vi), il.Add(2, read_vi(il, base_vi), il.Const(2, 1))));
         }
-        plan.direct_done = (l.dest != 0 || base_vi != 0);
       } else {
         for (uint8_t i = 0; i < 4; ++i) {
           if (lane_enabled(l.dest, i)) {
@@ -807,10 +839,10 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
             il.AddInstruction(il.Store(4, a, il.ZeroExtend(4, read_vi(il, l.it))));
           }
         }
-        plan.direct_done = true;
         return plan;
       }
-      il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), off, pkt_addr, fn_ctx)));
+      il.AddInstruction(
+          il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), off, pkt_addr, fn_ctx)));
       il.AddInstruction(il.SetRegister(4, kTempLowerF32, il.ZeroExtend(4, read_vi(il, l.it))));
       if (direct) {
         for (uint8_t i = 0; i < 4; ++i) {
@@ -819,7 +851,6 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
                 il.Store(4, vu_mem_lane_addr(il, il.Register(4, kTempLowerAddr), i), il.Register(4, kTempLowerF32)));
           }
         }
-        plan.direct_done = true;
       } else {
         plan.kind = LowerCommitKind::StoreVi32;
         plan.dest_mask = l.dest;
@@ -827,10 +858,18 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
       return plan;
     }
 
-    case VuLowerOp::Iadd: emit_vi(l.id, il.Add(2, read_vi(il, l.is), read_vi(il, l.it))); return plan;
-    case VuLowerOp::Isub: emit_vi(l.id, il.Sub(2, read_vi(il, l.is), read_vi(il, l.it))); return plan;
-    case VuLowerOp::Iand: emit_vi(l.id, il.And(2, read_vi(il, l.is), read_vi(il, l.it))); return plan;
-    case VuLowerOp::Ior: emit_vi(l.id, il.Or(2, read_vi(il, l.is), read_vi(il, l.it))); return plan;
+    case VuLowerOp::Iadd:
+      emit_vi(l.id, il.Add(2, read_vi(il, l.is), read_vi(il, l.it)));
+      return plan;
+    case VuLowerOp::Isub:
+      emit_vi(l.id, il.Sub(2, read_vi(il, l.is), read_vi(il, l.it)));
+      return plan;
+    case VuLowerOp::Iand:
+      emit_vi(l.id, il.And(2, read_vi(il, l.is), read_vi(il, l.it)));
+      return plan;
+    case VuLowerOp::Ior:
+      emit_vi(l.id, il.Or(2, read_vi(il, l.is), read_vi(il, l.it)));
+      return plan;
     case VuLowerOp::Iaddi:
       emit_vi(l.it, il.Add(2, read_vi(il, l.is), il.Const(2, static_cast<uint16_t>(l.simm))));
       return plan;
@@ -846,11 +885,9 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
       if (direct) {
         il.AddInstruction(il.SetRegister(4, VU_REG_Q, e));
         emit_div_status();
-        plan.direct_done = true;
       } else {
         il.AddInstruction(il.SetRegister(4, kTempLowerF32, e));
         plan.kind = LowerCommitKind::RegQ;
-        plan.updates_div_status = true;
       }
       return plan;
     }
@@ -859,11 +896,9 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
       if (direct) {
         il.AddInstruction(il.SetRegister(4, VU_REG_Q, e));
         emit_div_status();
-        plan.direct_done = true;
       } else {
         il.AddInstruction(il.SetRegister(4, kTempLowerF32, e));
         plan.kind = LowerCommitKind::RegQ;
-        plan.updates_div_status = true;
       }
       return plan;
     }
@@ -872,34 +907,29 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
       if (direct) {
         il.AddInstruction(il.SetRegister(4, VU_REG_Q, e));
         emit_div_status();
-        plan.direct_done = true;
       } else {
         il.AddInstruction(il.SetRegister(4, kTempLowerF32, e));
         plan.kind = LowerCommitKind::RegQ;
-        plan.updates_div_status = true;
       }
       return plan;
     }
     case VuLowerOp::Waitq:
-      if (direct) {
+      if (direct)
         il.AddInstruction(il.Intrinsic({}, VU_INTRIN_WAITQ, {}));
-        plan.direct_done = true;
-      } else {
+      else
         plan.kind = LowerCommitKind::Waitq;
-      }
       return plan;
     case VuLowerOp::Waitp:
-      if (direct) {
+      if (direct)
         il.AddInstruction(il.Intrinsic({}, VU_INTRIN_WAITP, {}));
-        plan.direct_done = true;
-      } else {
+      else
         plan.kind = LowerCommitKind::Waitp;
-      }
       return plan;
 
     case VuLowerOp::Rnext:
       if (direct) {
-        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(VU_REG_R)}, VU_INTRIN_RNEXT, {il.Register(4, VU_REG_R)}));
+        il.AddInstruction(
+            il.Intrinsic({RegisterOrFlag::Register(VU_REG_R)}, VU_INTRIN_RNEXT, {il.Register(4, VU_REG_R)}));
         if (!waw_suppress_vf && l.it != 0) {
           for (uint8_t i = 0; i < 4; ++i) {
             if (lane_enabled(l.dest, i)) {
@@ -907,7 +937,6 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
             }
           }
         }
-        plan.direct_done = true;
       } else {
         il.AddInstruction(
             il.Intrinsic({RegisterOrFlag::Register(kTempLowerF32)}, VU_INTRIN_RNEXT, {il.Register(4, VU_REG_R)}));
@@ -930,9 +959,7 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
           il.AddInstruction(il.SetRegister(4, direct ? vf_reg(l.it, i) : (kTempLowerVf + i), il.Register(4, VU_REG_R)));
         }
       }
-      if (direct) {
-        plan.direct_done = true;
-      } else {
+      if (!direct) {
         plan.kind = LowerCommitKind::VfDest;
         plan.dest_vf = l.it;
         plan.dest_mask = l.dest;
@@ -941,21 +968,18 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
     case VuLowerOp::Rinit:
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(direct ? VU_REG_R : kTempLowerF32)}, VU_INTRIN_RINIT,
                                      {read_vf(il, l.is, l.fsf)}));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegR;
+      if (!direct) plan.kind = LowerCommitKind::RegR;
       return plan;
     case VuLowerOp::Rxor:
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(direct ? VU_REG_R : kTempLowerF32)}, VU_INTRIN_RXOR,
                                      {il.Register(4, VU_REG_R), read_vf(il, l.is, l.fsf)}));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegR;
+      if (!direct) plan.kind = LowerCommitKind::RegR;
       return plan;
 
     // CLIP flags
     case VuLowerOp::Fcset:
       if (direct) {
         il.AddInstruction(il.SetRegister(4, VU_REG_CLIP, il.Const(4, l.uimm & 0xFFFFFFu)));
-        plan.direct_done = true;
       } else {
         il.AddInstruction(il.SetRegister(4, kTempLowerF32, il.Const(4, l.uimm & 0xFFFFFFu)));
         plan.kind = LowerCommitKind::RegClip;
@@ -988,7 +1012,6 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
                          il.And(2, il.Register(2, VU_REG_STATUS), il.Const(2, 0x3Fu)));
       if (direct) {
         il.AddInstruction(il.SetRegister(2, VU_REG_STATUS, val));
-        plan.direct_done = true;
       } else {
         il.AddInstruction(il.SetRegister(2, kTempLowerVi, val));
         plan.kind = LowerCommitKind::RegStatusSticky;
@@ -1010,8 +1033,12 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
     }
 
     // MAC flags (16-bit)
-    case VuLowerOp::Fmand: emit_vi(l.it, il.And(2, il.Register(2, VU_REG_MAC), read_vi(il, l.is))); return plan;
-    case VuLowerOp::Fmor: emit_vi(l.it, il.Or(2, il.Register(2, VU_REG_MAC), read_vi(il, l.is))); return plan;
+    case VuLowerOp::Fmand:
+      emit_vi(l.it, il.And(2, il.Register(2, VU_REG_MAC), read_vi(il, l.is)));
+      return plan;
+    case VuLowerOp::Fmor:
+      emit_vi(l.it, il.Or(2, il.Register(2, VU_REG_MAC), read_vi(il, l.is)));
+      return plan;
     case VuLowerOp::Fmeq:
       emit_vi(l.it, il.BoolToInt(2, il.CompareEqual(2, il.Register(2, VU_REG_MAC), read_vi(il, l.is))));
       return plan;
@@ -1024,21 +1051,25 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
           il.AddInstruction(il.SetRegister(4, direct ? vf_reg(l.it, i) : (kTempLowerVf + i), il.Register(4, VU_REG_P)));
         }
       }
-      if (direct) plan.direct_done = true;
-      else {
+      if (!direct) {
         plan.kind = LowerCommitKind::VfDest;
         plan.dest_vf = l.it;
         plan.dest_mask = l.dest;
       }
       return plan;
-    case VuLowerOp::Xtop: emit_vi(l.it, il.Register(2, VU_REG_TOP)); return plan;
-    case VuLowerOp::Xitop: emit_vi(l.it, il.Register(2, VU_REG_ITOP)); return plan;
+    case VuLowerOp::Xtop:
+      emit_vi(l.it, il.Register(2, VU_REG_TOP));
+      return plan;
+    case VuLowerOp::Xitop:
+      emit_vi(l.it, il.Register(2, VU_REG_ITOP));
+      return plan;
     case VuLowerOp::Xgkick:
       if (direct) {
-        il.AddInstruction(il.Intrinsic({}, VU_INTRIN_XGKICK, {vu_mem_addr_base(il, read_vi(il, l.is), 0, pkt_addr, fn_ctx)}));
-        plan.direct_done = true;
+        il.AddInstruction(
+            il.Intrinsic({}, VU_INTRIN_XGKICK, {vu_mem_addr_base(il, read_vi(il, l.is), 0, pkt_addr, fn_ctx)}));
       } else {
-        il.AddInstruction(il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), 0, pkt_addr, fn_ctx)));
+        il.AddInstruction(
+            il.SetRegister(4, kTempLowerAddr, vu_mem_addr_base(il, read_vi(il, l.is), 0, pkt_addr, fn_ctx)));
         plan.kind = LowerCommitKind::Xgkick;
       }
       return plan;
@@ -1047,76 +1078,68 @@ LowerPlan emit_or_stage_lower(const VuLowerInsn& l, uint64_t pkt_addr, const VuF
     case VuLowerOp::Ersadd:
     case VuLowerOp::Eleng:
     case VuLowerOp::Erleng: {
-      // Fresh leaf expressions per operand (zero ExprId DAG reuse!).
-      ExprId sum = il.FloatAdd(
-          4,
-          il.FloatAdd(4, il.FloatMult(4, read_vf(il, l.is, 0), read_vf(il, l.is, 0)),
-                      il.FloatMult(4, read_vf(il, l.is, 1), read_vf(il, l.is, 1))),
-          il.FloatMult(4, read_vf(il, l.is, 2), read_vf(il, l.is, 2)));
+      ExprId sum = il.FloatAdd(4,
+                               il.FloatAdd(4, il.FloatMult(4, read_vf(il, l.is, 0), read_vf(il, l.is, 0)),
+                                           il.FloatMult(4, read_vf(il, l.is, 1), read_vf(il, l.is, 1))),
+                               il.FloatMult(4, read_vf(il, l.is, 2), read_vf(il, l.is, 2)));
       ExprId res = sum;
-      if (l.op == VuLowerOp::Ersadd) res = il.FloatDiv(4, il.FloatConstSingle(1.0f), sum);
-      else if (l.op == VuLowerOp::Eleng) res = il.FloatSqrt(4, sum);
-      else if (l.op == VuLowerOp::Erleng) res = il.FloatDiv(4, il.FloatConstSingle(1.0f), il.FloatSqrt(4, sum));
+      if (l.op == VuLowerOp::Ersadd)
+        res = il.FloatDiv(4, il.FloatConstSingle(1.0f), sum);
+      else if (l.op == VuLowerOp::Eleng)
+        res = il.FloatSqrt(4, sum);
+      else if (l.op == VuLowerOp::Erleng)
+        res = il.FloatDiv(4, il.FloatConstSingle(1.0f), il.FloatSqrt(4, sum));
       il.AddInstruction(il.SetRegister(4, direct ? VU_REG_P : kTempLowerF32, res));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
     }
     case VuLowerOp::Esum: {
       ExprId sum = il.FloatAdd(4, il.FloatAdd(4, read_vf(il, l.is, 0), read_vf(il, l.is, 1)),
                                il.FloatAdd(4, read_vf(il, l.is, 2), read_vf(il, l.is, 3)));
       il.AddInstruction(il.SetRegister(4, direct ? VU_REG_P : kTempLowerF32, sum));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
     }
     case VuLowerOp::Esqrt:
-      il.AddInstruction(il.SetRegister(4, direct ? VU_REG_P : kTempLowerF32, il.FloatSqrt(4, read_vf(il, l.is, l.fsf))));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      il.AddInstruction(
+          il.SetRegister(4, direct ? VU_REG_P : kTempLowerF32, il.FloatSqrt(4, read_vf(il, l.is, l.fsf))));
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
     case VuLowerOp::Ersqrt:
-      il.AddInstruction(il.SetRegister(
-          4, direct ? VU_REG_P : kTempLowerF32,
-          il.FloatDiv(4, il.FloatConstSingle(1.0f), il.FloatSqrt(4, read_vf(il, l.is, l.fsf)))));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      il.AddInstruction(
+          il.SetRegister(4, direct ? VU_REG_P : kTempLowerF32,
+                         il.FloatDiv(4, il.FloatConstSingle(1.0f), il.FloatSqrt(4, read_vf(il, l.is, l.fsf)))));
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
     case VuLowerOp::Ercpr:
       il.AddInstruction(il.SetRegister(4, direct ? VU_REG_P : kTempLowerF32,
                                        il.FloatDiv(4, il.FloatConstSingle(1.0f), read_vf(il, l.is, l.fsf))));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
     case VuLowerOp::Esin:
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(direct ? VU_REG_P : kTempLowerF32)}, VU_INTRIN_ESIN,
                                      {read_vf(il, l.is, l.fsf)}));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
     case VuLowerOp::Eatan:
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(direct ? VU_REG_P : kTempLowerF32)}, VU_INTRIN_EATAN,
                                      {read_vf(il, l.is, l.fsf)}));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
     case VuLowerOp::Eatanxy:
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(direct ? VU_REG_P : kTempLowerF32)}, VU_INTRIN_EATAN,
                                      {il.FloatDiv(4, read_vf(il, l.is, 1), read_vf(il, l.is, 0))}));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
     case VuLowerOp::Eatanxz:
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(direct ? VU_REG_P : kTempLowerF32)}, VU_INTRIN_EATAN,
                                      {il.FloatDiv(4, read_vf(il, l.is, 2), read_vf(il, l.is, 0))}));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
     case VuLowerOp::Eexp:
       il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(direct ? VU_REG_P : kTempLowerF32)}, VU_INTRIN_EEXP,
                                      {read_vf(il, l.is, l.fsf)}));
-      if (direct) plan.direct_done = true;
-      else plan.kind = LowerCommitKind::RegP;
+      if (!direct) plan.kind = LowerCommitKind::RegP;
       return plan;
   }
   return plan;
@@ -1193,7 +1216,7 @@ void commit_staged_lower(const VuPacket& pkt, const LowerPlan& lp, bool waw_supp
       break;
     case LowerCommitKind::RegQ:
       il.AddInstruction(il.SetRegister(4, VU_REG_Q, il.Register(4, kTempLowerF32)));
-      if (lp.updates_div_status && track_status) {
+      if (track_status) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(VU_REG_STATUS)}, VU_INTRIN_UPDATE_DIV_STATUS,
                                        {il.Register(2, VU_REG_STATUS), il.Register(4, VU_REG_Q)}));
       }
@@ -1243,38 +1266,34 @@ void lift_nonbranch_body(const VuPacket& pkt, const VuFnCtx* fn_ctx, LowLevelILF
 
   const UpperPlan up_info = analyze_upper_plan(pkt.upper);
 
-  // Exact dependency analysis between Upper and Lower slots so non-conflicting packets emit zero temps!
+  // Exact dependency analysis between Upper and Lower slots so non-conflicting packets emit zero temps.
   const bool upper_writes_for_lower =
-      (upper_has_vf && vu_lower_reads_vf(pkt.lower, upper_vf)) ||
+      (upper_has_vf && vu_lower_read_vf_mask(pkt.lower, upper_vf) != 0) ||
       (up_info.writes_clip && vu_lower_reads_clip(pkt.lower.op)) ||
       (up_info.updates_mac && track_mac && (vu_lower_reads_mac(pkt.lower.op) || vu_lower_reads_status(pkt.lower.op)));
 
   const bool lower_writes_for_upper =
-      (lower_has_vf && !waw_suppress_lower_vf && vu_upper_reads_vf(pkt.upper, lower_vf)) ||
+      (lower_has_vf && !waw_suppress_lower_vf && vu_upper_read_vf_mask(pkt.upper, lower_vf) != 0) ||
       (pkt.lower.op == VuLowerOp::Loi && vu_upper_reads_i(pkt.upper.op)) ||
       ((pkt.lower.op == VuLowerOp::Div || pkt.lower.op == VuLowerOp::Sqrt || pkt.lower.op == VuLowerOp::Rsqrt) &&
-       vu_upper_reads_q(pkt.upper.op)) ||
-      (pkt.lower.op == VuLowerOp::Fcset && up_info.writes_clip);
+       vu_upper_reads_q(pkt.upper.op));
 
-  // Special WAW status/clip ordering: if Upper FMAC updates status AND Lower is Fsset, Fsset sets sticky [11:6]
-  // while Upper FMAC sets live [5:0] and ORs into sticky [11:6] — running Lower (Fsset) first handles that cleanly!
+  // If Upper FMAC updates status and Lower is Fsset, Fsset writes sticky [11:6] while Upper sets live [5:0]
+  // and ORs into sticky [11:6]; running Lower (Fsset) first models that without staging.
   const bool status_both = (up_info.updates_mac && track_status && pkt.lower.op == VuLowerOp::Fsset);
-  const bool clip_both = (up_info.writes_clip && pkt.lower.op == VuLowerOp::Fcset);
 
-  if (!upper_writes_for_lower && !status_both && !clip_both) {
-    // Fast path A: Upper doesn't touch anything Lower reads -> emit Upper directly, then Lower directly!
+  if (!upper_writes_for_lower && !status_both) {
     const UpperPlan up = emit_or_stage_upper(pkt.upper, track_mac, false, il);
     commit_upper(up, fn_ctx, il);
     emit_or_stage_lower(pkt.lower, pkt.addr, fn_ctx, waw_suppress_lower_vf, track_status, true, il);
-  } else if (!lower_writes_for_upper && !clip_both) {
-    // Fast path B: Lower doesn't touch anything Upper reads -> emit Lower directly first, then Upper directly!
+  } else if (!lower_writes_for_upper) {
     emit_or_stage_lower(pkt.lower, pkt.addr, fn_ctx, waw_suppress_lower_vf, track_status, true, il);
     const UpperPlan up = emit_or_stage_upper(pkt.upper, track_mac, false, il);
     commit_upper(up, fn_ctx, il);
   } else {
-    // True cyclic Upper <-> Lower dependency: stage both before committing!
     const UpperPlan up = emit_or_stage_upper(pkt.upper, track_mac, true, il);
-    const LowerPlan lp = emit_or_stage_lower(pkt.lower, pkt.addr, fn_ctx, waw_suppress_lower_vf, track_status, false, il);
+    const LowerPlan lp =
+        emit_or_stage_lower(pkt.lower, pkt.addr, fn_ctx, waw_suppress_lower_vf, track_status, false, il);
     commit_upper(up, fn_ctx, il);
     commit_staged_lower(pkt, lp, waw_suppress_lower_vf, track_status, il);
   }
@@ -1327,17 +1346,35 @@ bool lift_vu_packet_with_delay(const VuPacket& pkt, const VuPacket* delay_pkt, c
     safe_set_cur_addr(il, pkt.addr);
   };
 
-  // E-bit microprogram halt: execute current packet body, execute 1 delay packet, then return!
+  // E-bit microprogram halt: execute current packet body, execute 1 delay packet, then return.
   if (pkt.upper.e_bit) {
     lift_nonbranch_body(pkt, fn_ctx, il);
     emit_delay();
+    if (fn_ctx && !fn_ctx->has_sink) {
+      for (uint8_t r = 1; r < 32; ++r) {
+        const uint8_t m = fn_ctx->halt_out_vf[r];
+        if (!m) continue;
+        std::vector<ExprId> args;
+        args.reserve(4);
+        for (uint8_t l = 0; l < 4; ++l) {
+          if (lane_enabled(m, l)) args.push_back(read_vf(il, r, l));
+        }
+        if (!args.empty()) {
+          il.AddInstruction(il.Intrinsic({}, VU_INTRIN_HALT_VF1 + static_cast<uint32_t>(args.size() - 1), args));
+        }
+      }
+      for (uint8_t i = 1; i < 16; ++i) {
+        if ((fn_ctx->halt_out_vi >> i) & 1u) {
+          il.AddInstruction(il.Intrinsic({}, VU_INTRIN_HALT_VI, {read_vi(il, i)}));
+        }
+      }
+    }
     il.AddInstruction(il.Return(il.Const(4, 0)));
     return true;
   }
 
   // Lower-slot branches (Note: Upper half of branch packet executes in parallel BEFORE delay slot!)
-  const uint8_t stale_vi =
-      (fn_ctx && fn_ctx->vi_backup_use.count(pkt.addr)) ? fn_ctx->vi_backup_use.at(pkt.addr) : 0;
+  const uint8_t stale_vi = (fn_ctx && fn_ctx->vi_backup_use.count(pkt.addr)) ? fn_ctx->vi_backup_use.at(pkt.addr) : 0;
 
   switch (pkt.effective_branch) {
     case VuBranchKind::Unconditional:
@@ -1366,7 +1403,8 @@ bool lift_vu_packet_with_delay(const VuPacket& pkt, const VuPacket* delay_pkt, c
       }
       lift_nonbranch_body(pkt, fn_ctx, il);
       emit_delay();
-      ExprId target = need_snap ? il.Register(4, kTempBranchTarget) : vu_indirect_target(il, pkt.lower.is, pkt.addr, fn_ctx);
+      ExprId target =
+          need_snap ? il.Register(4, kTempBranchTarget) : vu_indirect_target(il, pkt.lower.is, pkt.addr, fn_ctx);
       if (pkt.effective_branch == VuBranchKind::Return) {
         il.AddInstruction(il.Return(target));
       } else {
@@ -1387,7 +1425,8 @@ bool lift_vu_packet_with_delay(const VuPacket& pkt, const VuPacket* delay_pkt, c
         il.AddInstruction(il.SetRegister(2, vi_reg(link_vi), il.Const(2, link_idx)));
       }
       emit_delay();
-      ExprId target = need_snap ? il.Register(4, kTempBranchTarget) : vu_indirect_target(il, pkt.lower.is, pkt.addr, fn_ctx);
+      ExprId target =
+          need_snap ? il.Register(4, kTempBranchTarget) : vu_indirect_target(il, pkt.lower.is, pkt.addr, fn_ctx);
       il.AddInstruction(il.Call(target));
       return true;
     }
@@ -1405,8 +1444,8 @@ bool lift_vu_packet_with_delay(const VuPacket& pkt, const VuPacket* delay_pkt, c
       BNLowLevelILLabel* false_existing = safe_label_for_addr(il, fallthrough);
       ExprId cond = need_snap ? il.CompareNotEqual(1, il.Register(1, kTempBranchCond), il.Const(1, 0))
                               : vu_branch_cond(pkt.lower, 0, il);
-      il.AddInstruction(il.If(cond, true_existing ? *true_existing : taken_lbl,
-                              false_existing ? *false_existing : not_taken_lbl));
+      il.AddInstruction(
+          il.If(cond, true_existing ? *true_existing : taken_lbl, false_existing ? *false_existing : not_taken_lbl));
       if (!true_existing) {
         il.MarkLabel(taken_lbl);
         emit_jump_to_target(il, pkt.effective_target);

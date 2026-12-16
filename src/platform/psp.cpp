@@ -4,23 +4,13 @@
 #include <unordered_map>
 
 #include "data/psp_nids.hpp"
-#include "platform/clang_target.hpp"
+#include "platform/platform_common.hpp"
 
 using namespace BinaryNinja;
 
 namespace ps2psp::platform {
 
 namespace {
-
-class PspPlatform final : public Platform {
- public:
-  explicit PspPlatform(Architecture* arch) : Platform(arch, "psp-allegrex") {}
-
-  void AdjustTypeParserInput(Ref<TypeParser> parser, std::vector<std::string>& arguments,
-                             std::vector<std::pair<std::string, std::string>>&) override {
-    adjust_clang_target(std::move(parser), arguments, "mipsel-unknown-elf");
-  }
-};
 
 void register_psp_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingConvention> cc) {
   Ref<TypeLibrary> tl = new TypeLibrary(arch, "psp-sdk");
@@ -35,7 +25,6 @@ void register_psp_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingCon
   auto u64 = Type::IntegerType(8, false);
   auto i64 = Type::IntegerType(8, true);
   auto f32 = Type::FloatType(4);
-  auto ch = Type::IntegerType(1, true);
   auto pvoid = Type::PointerType(4, Type::VoidType());
 
   std::unordered_map<std::string, Ref<Type>> types;
@@ -44,7 +33,7 @@ void register_psp_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingCon
     types[name] = t;
   };
 
-  // Core PSP scalar typedefs (SceResult & PspGeCmd match HLIL ConstantRenderers in Phase 6!)
+  // Core PSP scalar typedefs (SceResult and PspGeCmd also match HLIL constant renderers).
   reg_type("SceUID", i32);
   reg_type("SceSize", u32);
   reg_type("SceSSize", i32);
@@ -73,7 +62,7 @@ void register_psp_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingCon
     StructureBuilder sb;
     sb.AddMemberAtOffset(u16, "modAttribute", 0x00);
     sb.AddMemberAtOffset(Type::ArrayType(u8, 2), "modVersion", 0x02);
-    sb.AddMemberAtOffset(Type::ArrayType(ch, 28), "modName", 0x04);
+    sb.AddMemberAtOffset(Type::ArrayType(i8, 28), "modName", 0x04);
     sb.AddMemberAtOffset(u32, "gp_value", 0x20);
     sb.AddMemberAtOffset(u32, "ent_top", 0x24);
     sb.AddMemberAtOffset(u32, "ent_end", 0x28);
@@ -87,7 +76,7 @@ void register_psp_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingCon
   {
     StructureBuilder sb;
     sb.AddMemberAtOffset(Type::NamedType(QualifiedName("SceSize"), types["SceSize"]), "size", 0x00);
-    sb.AddMemberAtOffset(Type::ArrayType(ch, 32), "name", 0x04);
+    sb.AddMemberAtOffset(Type::ArrayType(i8, 32), "name", 0x04);
     sb.AddMemberAtOffset(u32, "attr", 0x24);
     sb.AddMemberAtOffset(i32, "status", 0x28);
     sb.AddMemberAtOffset(pvoid, "entry", 0x2C);
@@ -112,7 +101,7 @@ void register_psp_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingCon
   {
     StructureBuilder sb;
     sb.AddMemberAtOffset(Type::NamedType(QualifiedName("SceSize"), types["SceSize"]), "size", 0x00);
-    sb.AddMemberAtOffset(Type::ArrayType(ch, 32), "name", 0x04);
+    sb.AddMemberAtOffset(Type::ArrayType(i8, 32), "name", 0x04);
     sb.AddMemberAtOffset(u32, "attr", 0x24);
     sb.AddMemberAtOffset(i32, "initCount", 0x28);
     sb.AddMemberAtOffset(i32, "currentCount", 0x2C);
@@ -140,7 +129,7 @@ void register_psp_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingCon
   {
     StructureBuilder sb;
     sb.AddMemberAtOffset(Type::NamedType(QualifiedName("SceIoStat"), types["SceIoStat"]), "d_stat", 0x00);
-    sb.AddMemberAtOffset(Type::ArrayType(ch, 256), "d_name", 0x58);
+    sb.AddMemberAtOffset(Type::ArrayType(i8, 256), "d_name", 0x58);
     sb.AddMemberAtOffset(pvoid, "d_private", 0x158);
     sb.AddMemberAtOffset(i32, "dummy", 0x15C);
     sb.SetWidth(0x160);
@@ -167,7 +156,7 @@ void register_psp_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingCon
     reg_type("SceGeContext", Type::StructureType(sb.Finalize()));
   }
 
-  // Register all ~1,788 curated PSP SDK prototypes into psp-sdk TypeLibrary!
+  // Register curated PSP SDK prototypes into psp-sdk TypeLibrary.
   for (const auto* e = data::psp_protos_begin(); e != data::psp_protos_end(); ++e) {
     Ref<Type> fty = parse_sdk_prototype(e->prototype, cc, types, e->noreturn, false, 0);
     if (fty) {
@@ -182,7 +171,7 @@ void register_psp_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingCon
 }  // namespace
 
 Ref<Platform> register_psp_platform(Architecture* allegrex_arch) {
-  Ref<Platform> plat = new PspPlatform(allegrex_arch);
+  Ref<Platform> plat = new MipsElPlatform(allegrex_arch, "psp-allegrex");
   auto eabi32 = allegrex_arch->GetCallingConventionByName("psp-eabi32");
   auto psp_sys = allegrex_arch->GetCallingConventionByName("psp-syscall");
 

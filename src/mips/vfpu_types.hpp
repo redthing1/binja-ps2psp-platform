@@ -20,82 +20,161 @@ enum class VfpuOp : uint16_t {
   Invalid = 0,
 
   // COP2 scalar transfers & branches (preserve prefixes unless mtv/mtvc writes ctrl 0..2)
-  Mfv, Mtv, Mfvc, Mtvc,
-  Bvf, Bvt, Bvfl, Bvtl,
+  Mfv,
+  Mtv,
+  Mfvc,
+  Mtvc,
+  Bvf,
+  Bvt,
+  Bvfl,
+  Bvtl,
 
   // Loads & stores (preserve prefixes; loads ignore DPFX!)
-  LvS, SvS,
-  LvQ, SvQ,
-  LvlQ, LvrQ, SvlQ, SvrQ,
+  LvS,
+  SvS,
+  LvQ,
+  SvQ,
+  LvlQ,
+  LvrQ,
+  SvlQ,
+  SvrQ,
 
   // Prefix setters & immediate loads
-  Vpfxs, Vpfxt, Vpfxd,
-  Viim, Vfim,
+  Vpfxs,
+  Vpfxt,
+  Vpfxd,
+  Viim,
+  Vfim,
 
   // Control moves & sync (preserve prefixes unless vmtvc writes ctrl 0..2)
-  Vmfvc, Vmtvc,
-  Vnop, Vsync, Vflush,
+  Vmfvc,
+  Vmtvc,
+  Vnop,
+  Vsync,
+  Vflush,
 
   // VFPU0 (op=24)
-  Vadd, Vsub, Vsbn, Vdiv,
+  Vadd,
+  Vsub,
+  Vsbn,
+  Vdiv,
 
   // VFPU1 (op=25)
-  Vmul, Vdot, Vscl, Vhdp, Vcrs, Vdet,
+  Vmul,
+  Vdot,
+  Vscl,
+  Vhdp,
+  Vcrs,
+  Vdet,
 
   // VFPU3 (op=27)
-  Vcmp, Vmin, Vmax, Vscmp, Vsge, Vslt,
+  Vcmp,
+  Vmin,
+  Vmax,
+  Vscmp,
+  Vsge,
+  Vslt,
 
   // VFPU4 (op=52, sub=0)
-  Vmov, Vabs, Vneg, Vidt, Vsat0, Vsat1, Vzero, Vone,
-  Vrcp, Vrsq, Vsin, Vcos, Vexp2, Vlog2, Vsqrt, Vasin,
-  Vnrcp, Vnsin, Vrexp2,
+  Vmov,
+  Vabs,
+  Vneg,
+  Vidt,
+  Vsat0,
+  Vsat1,
+  Vzero,
+  Vone,
+  Vrcp,
+  Vrsq,
+  Vsin,
+  Vcos,
+  Vexp2,
+  Vlog2,
+  Vsqrt,
+  Vasin,
+  Vnrcp,
+  Vnsin,
+  Vrexp2,
 
   // VFPU7 (op=52, sub=1)
-  Vrnds, VrndI, VrndF1, VrndF2,
-  Vf2h, Vh2f, Vsbz, Vlgb,
-  Vuc2i, Vc2i, Vus2i, Vs2i,
-  Vi2uc, Vi2c, Vi2us, Vi2s,
+  Vrnds,
+  VrndI,
+  VrndF1,
+  VrndF2,
+  Vf2h,
+  Vh2f,
+  Vsbz,
+  Vlgb,
+  Vuc2i,
+  Vc2i,
+  Vus2i,
+  Vs2i,
+  Vi2uc,
+  Vi2c,
+  Vi2us,
+  Vi2s,
 
   // VFPU9 (op=52, sub=2)
-  Vsrt1, Vsrt2, Vbfy1, Vbfy2,
-  Vocp, Vsocp, Vfad, Vavg,
-  Vsrt3, Vsrt4, Vsgn,
-  Vt4444, Vt5551, Vt5650,
+  Vsrt1,
+  Vsrt2,
+  Vbfy1,
+  Vbfy2,
+  Vocp,
+  Vsocp,
+  Vfad,
+  Vavg,
+  Vsrt3,
+  Vsrt4,
+  Vsgn,
+  Vt4444,
+  Vt5551,
+  Vt5650,
 
   // VFPU4Jump direct (op=52, sub=3, 16..21, 24..31)
   Vcst,
-  Vf2in, Vf2iz, Vf2iu, Vf2id,
+  Vf2in,
+  Vf2iz,
+  Vf2iu,
+  Vf2id,
   Vi2f,
-  Vcmovt, Vcmovf,
+  Vcmovt,
+  Vcmovf,
   Vwbn,
 
   // VFPU6 (op=60)
-  Vmmul, Vtfm, Vhtfm, Vmscl,
-  Vcrsp, Vqmul,
-  Vmmov, Vmidt, Vmzero, Vmone,
+  Vmmul,
+  Vtfm,
+  Vhtfm,
+  Vmscl,
+  Vcrsp,
+  Vqmul,
+  Vmmov,
+  Vmidt,
+  Vmzero,
+  Vmone,
   Vrot,
 };
 
 enum class VfpuPrefixBehavior : uint8_t {
-  Preserves = 0,       // Does NOT consume or modify SPFX/TPFX/DPFX
-  SetsSpfx,            // vpfxs
-  SetsTpfx,            // vpfxt
-  SetsDpfx,            // vpfxd
-  WritesCtrlReg,       // mtvc / vmtvc (if ctrl 0/1/2 -> Unknown, else Preserves)
-  Consumes,            // Consumes & resets SPFX/TPFX/DPFX to default
+  Preserves = 0,  // Does NOT consume or modify SPFX/TPFX/DPFX
+  SetsSpfx,       // vpfxs
+  SetsTpfx,       // vpfxt
+  SetsDpfx,       // vpfxd
+  WritesCtrlReg,  // mtvc / vmtvc (if ctrl 0/1/2 -> Unknown, else Preserves)
+  Consumes,       // Consumes & resets SPFX/TPFX/DPFX to default
 };
 
 struct VfpuDecoded {
   VfpuOp op = VfpuOp::Invalid;
   VfpuSize size = VfpuSize::S;
   VfpuPrefixBehavior prefix_behavior = VfpuPrefixBehavior::Preserves;
-  uint8_t vd = 0;       // 7-bit VFPU reg/matrix (or ctrl reg)
-  uint8_t vs = 0;       // 7-bit VFPU reg/matrix (or GPR rs)
-  uint8_t vt = 0;       // 7-bit VFPU reg/matrix (or GPR rt)
-  uint8_t gpr = 0;      // MIPS GPR (rt for mfv/mtv, rs for lv/sv)
-  uint8_t ctrl = 0;     // VFPU control reg 0..15 (for mfvc/mtvc/vmfvc/vmtvc)
-  uint8_t imm8 = 0;     // scale / cond / cc / vrot imm5 / vcst const / vwbn exp
-  bool wb = false;      // sv.q , wb
+  uint8_t vd = 0;    // 7-bit VFPU reg/matrix (or ctrl reg)
+  uint8_t vs = 0;    // 7-bit VFPU reg/matrix (or GPR rs)
+  uint8_t vt = 0;    // 7-bit VFPU reg/matrix (or GPR rt)
+  uint8_t gpr = 0;   // MIPS GPR (rt for mfv/mtv, rs for lv/sv)
+  uint8_t ctrl = 0;  // VFPU control reg 0..15 (for mfvc/mtvc/vmfvc/vmtvc)
+  uint8_t imm8 = 0;  // scale / cond / cc / vrot imm5 / vcst const / vwbn exp
+  bool wb = false;   // sv.q , wb
   bool branch_likely = false;
   int32_t simm = 0;     // memory offset / viim imm16
   uint32_t uimm = 0;    // 20-bit prefix data / vfim bits

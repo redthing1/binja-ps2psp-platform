@@ -185,7 +185,7 @@ def parse_exports_tab(clean: str, entries: dict[tuple[str, int], tuple[str, str]
             continue
         if re.match(r"^#\s*endif\b", s):
             if in_table and pp_stack:
-                saved, max_o = pp_stack.pop()
+                _, max_o = pp_stack.pop()
                 ord_idx = max(max_o, ord_idx)
             continue
 

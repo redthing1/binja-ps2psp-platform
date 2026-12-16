@@ -4,23 +4,13 @@
 #include <unordered_map>
 
 #include "data/ps2_ee_syscalls.hpp"
-#include "platform/clang_target.hpp"
+#include "platform/platform_common.hpp"
 
 using namespace BinaryNinja;
 
 namespace ps2psp::platform {
 
 namespace {
-
-class Ps2EePlatform final : public Platform {
- public:
-  explicit Ps2EePlatform(Architecture* arch) : Platform(arch, "ps2-ee") {}
-
-  void AdjustTypeParserInput(Ref<TypeParser> parser, std::vector<std::string>& arguments,
-                             std::vector<std::pair<std::string, std::string>>&) override {
-    adjust_clang_target(std::move(parser), arguments, "mipsel-unknown-elf");
-  }
-};
 
 void register_ps2_ee_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingConvention> sys_cc) {
   Ref<TypeLibrary> tl = new TypeLibrary(arch, "SYSCALLS");
@@ -116,74 +106,9 @@ void register_ps2_ee_typelib(Architecture* arch, Ref<Platform> plat, Ref<Calling
     reg_type("ee_sema_t", Type::StructureType(sb.Finalize()));
   }
 
-  // SifDmaTransfer_t
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(pvoid, "src", 0x00);
-    sb.AddMemberAtOffset(pvoid, "dest", 0x04);
-    sb.AddMemberAtOffset(i32, "size", 0x08);
-    sb.AddMemberAtOffset(i32, "attr", 0x0C);
-    sb.SetWidth(0x10);
-    reg_type("SifDmaTransfer_t", Type::StructureType(sb.Finalize()));
-  }
+  register_ps2_sif_types(tl, types);
 
-  // SifCmdHeader_t
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(u32, "psize_dsize", 0x00);
-    sb.AddMemberAtOffset(pvoid, "dest", 0x04);
-    sb.AddMemberAtOffset(i32, "cid", 0x08);
-    sb.AddMemberAtOffset(u32, "opt", 0x0C);
-    sb.SetWidth(0x10);
-    reg_type("SifCmdHeader_t", Type::StructureType(sb.Finalize()));
-  }
-
-  // SifRpcHeader_t / SifRpcClientData_t / SifRpcServerData_t
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(pvoid, "pkt_addr", 0x00);
-    sb.AddMemberAtOffset(u32, "rpc_id", 0x04);
-    sb.AddMemberAtOffset(i32, "sema_id", 0x08);
-    sb.AddMemberAtOffset(u32, "mode", 0x0C);
-    sb.SetWidth(0x10);
-    reg_type("SifRpcHeader_t", Type::StructureType(sb.Finalize()));
-  }
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(Type::NamedType(QualifiedName("SifRpcHeader_t"), types["SifRpcHeader_t"]), "hdr", 0x00);
-    sb.AddMemberAtOffset(u32, "command", 0x10);
-    sb.AddMemberAtOffset(pvoid, "buff", 0x14);
-    sb.AddMemberAtOffset(pvoid, "cbuff", 0x18);
-    sb.AddMemberAtOffset(pvoid, "end_function", 0x1C);
-    sb.AddMemberAtOffset(pvoid, "end_param", 0x20);
-    sb.AddMemberAtOffset(pvoid, "server", 0x24);
-    sb.SetWidth(0x28);
-    reg_type("SifRpcClientData_t", Type::StructureType(sb.Finalize()));
-  }
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(i32, "sid", 0x00);
-    sb.AddMemberAtOffset(pvoid, "func", 0x04);
-    sb.AddMemberAtOffset(pvoid, "buff", 0x08);
-    sb.AddMemberAtOffset(i32, "size", 0x0C);
-    sb.AddMemberAtOffset(pvoid, "cfunc", 0x10);
-    sb.AddMemberAtOffset(pvoid, "cbuff", 0x14);
-    sb.AddMemberAtOffset(i32, "size2", 0x18);
-    sb.AddMemberAtOffset(pvoid, "client", 0x1C);
-    sb.AddMemberAtOffset(pvoid, "pkt_addr", 0x20);
-    sb.AddMemberAtOffset(i32, "rpc_number", 0x24);
-    sb.AddMemberAtOffset(pvoid, "receive", 0x28);
-    sb.AddMemberAtOffset(i32, "rsize", 0x2C);
-    sb.AddMemberAtOffset(i32, "rmode", 0x30);
-    sb.AddMemberAtOffset(i32, "rid", 0x34);
-    sb.AddMemberAtOffset(pvoid, "link", 0x38);
-    sb.AddMemberAtOffset(pvoid, "next", 0x3C);
-    sb.AddMemberAtOffset(pvoid, "base", 0x40);
-    sb.SetWidth(0x44);
-    reg_type("SifRpcServerData_t", Type::StructureType(sb.Finalize()));
-  }
-
-  // Register ALL 151 signed PS2 EE BIOS syscalls (positive + negative ISR stored as uint32_t(int32_t(-n)))!
+  // Register signed PS2 EE BIOS syscalls (positive and negative ISR entries stored as uint32_t(int32_t(n))).
   for (const auto* e = data::ps2_ee_syscalls_begin(); e != data::ps2_ee_syscalls_end(); ++e) {
     const uint32_t id = static_cast<uint32_t>(e->num);
     Ref<Type> fty = parse_sdk_prototype(e->prototype, sys_cc, types, e->noreturn, true, id);
@@ -199,7 +124,7 @@ void register_ps2_ee_typelib(Architecture* arch, Ref<Platform> plat, Ref<Calling
 }  // namespace
 
 Ref<Platform> register_ps2_ee_platform(Architecture* r5900_arch) {
-  Ref<Platform> plat = new Ps2EePlatform(r5900_arch);
+  Ref<Platform> plat = new MipsElPlatform(r5900_arch, "ps2-ee");
   auto eabi64 = r5900_arch->GetCallingConventionByName("ps2-eabi64");
   auto n32 = r5900_arch->GetCallingConventionByName("ps2-n32");
   auto ee_sys = r5900_arch->GetCallingConventionByName("ps2-ee-syscall");

@@ -120,17 +120,18 @@ TEST_CASE("PSP VFPU prefix survives scalar/mem/lv.q/vnop, annotates disasm, fold
   // 0x18: vadd.q C000, C100, C200  (consumes ALL 3 prefixes!)
   // 0x1C: jr $ra; nop
   const uint32_t addiu = (0x09u << 26) | (REG_A0 << 21) | (REG_A1 << 16) | 16u;
-  auto bv = make_arch_code_view(psp, 0x08804000, {
-      vpfxs(s_pfx),
-      addiu,
-      lv_q(REG_A0, 0x04 /* C100 */, 0),
-      vpfxt(t_pfx),
-      0xFFFF0000u,  // vnop
-      vpfxd(d_pfx),
-      vadd_q(0x00 /* C000 */, 0x04 /* C100 */, 0x08 /* C200 */),
-      jr_ra(),
-      0u,
-  });
+  auto bv = make_arch_code_view(psp, 0x08804000,
+                                {
+                                    vpfxs(s_pfx),
+                                    addiu,
+                                    lv_q(REG_A0, 0x04 /* C100 */, 0),
+                                    vpfxt(t_pfx),
+                                    0xFFFF0000u,  // vnop
+                                    vpfxd(d_pfx),
+                                    vadd_q(0x00 /* C000 */, 0x04 /* C100 */, 0x08 /* C200 */),
+                                    jr_ra(),
+                                    0u,
+                                });
 
   auto funcs = bv->GetAnalysisFunctionList();
   REQUIRE(funcs.size() == 1);
@@ -241,15 +242,16 @@ TEST_CASE("PSP VFPU non-adjacent lvl.q/lvr.q and svl.q/svr.q fuse into 4 contigu
   // 0x10: svr.q C000, 16($a1)  (fuses with 0x0C -> 4 stores at $a1 + {16,20,24,28}!)
   // 0x14: jr $ra; nop
   const uint32_t addiu = (0x09u << 26) | (REG_A1 << 21) | (REG_A2 << 16) | 4u;
-  auto bv = make_arch_code_view(psp, 0x08804000, {
-      lvl_q(REG_A0, 0x00, 12),
-      addiu,
-      lvr_q(REG_A0, 0x00, 0),
-      svl_q(REG_A1, 0x00, 28),
-      svr_q(REG_A1, 0x00, 16),
-      jr_ra(),
-      0u,
-  });
+  auto bv = make_arch_code_view(psp, 0x08804000,
+                                {
+                                    lvl_q(REG_A0, 0x00, 12),
+                                    addiu,
+                                    lvr_q(REG_A0, 0x00, 0),
+                                    svl_q(REG_A1, 0x00, 28),
+                                    svr_q(REG_A1, 0x00, 16),
+                                    jr_ra(),
+                                    0u,
+                                });
 
   auto funcs = bv->GetAnalysisFunctionList();
   REQUIRE(funcs.size() == 1);
@@ -270,14 +272,14 @@ TEST_CASE("PSP VFPU non-adjacent lvl.q/lvr.q and svl.q/svr.q fuse into 4 contigu
   CHECK_MSG(store_count == 4, "expected 4 fused stores (not 8 unpaired), got " << store_count);
 }
 
-TEST_CASE("PSP VFPU hardening: vhtfm4 vt vector, mfvc prefix observation, clobbered lvl/lvr no-fuse, vscl const") {
+TEST_CASE("PSP VFPU: vhtfm4 vt vector, mfvc prefix observation, clobbered lvl/lvr no-fuse, vscl const") {
   auto psp = Architecture::GetByName("psp-allegrex");
   REQUIRE(psp != nullptr);
 
   // 1) vhtfm4.q C000, M100, C200 -> vt MUST decode as 4-lane vector (C200), not scalar (S200)!
-  //    vhtfm4.q: op=0x3C (VFPU6), ins=((word>>23)&3)=3 -> rs=0x0C, tsz=Triple (vfpu_sz_bits(3)), vt=0x08 (C200), vs=0x04 (M100), vd=0x00 (C000).
-  const uint32_t vhtfm4_word =
-      (0x3Cu << 26) | (0x0Cu << 21) | (0x08u << 16) | (0x04u << 8) | 0x00u | vfpu_sz_bits(3);
+  //    vhtfm4.q: op=0x3C (VFPU6), ins=((word>>23)&3)=3 -> rs=0x0C, tsz=Triple (vfpu_sz_bits(3)), vt=0x08 (C200),
+  //    vs=0x04 (M100), vd=0x00 (C000).
+  const uint32_t vhtfm4_word = (0x3Cu << 26) | (0x0Cu << 21) | (0x08u << 16) | (0x04u << 8) | 0x00u | vfpu_sz_bits(3);
   uint8_t wb[4] = {
       static_cast<uint8_t>(vhtfm4_word & 0xFFu),
       static_cast<uint8_t>((vhtfm4_word >> 8) & 0xFFu),
@@ -312,13 +314,14 @@ TEST_CASE("PSP VFPU hardening: vhtfm4 vt vector, mfvc prefix observation, clobbe
 
   // 3) Clobbered base register between lvl.q and lvr.q MUST prevent quad-pair fusion!
   const uint32_t clobber_a0 = (0x09u << 26) | (REG_A0 << 21) | (REG_A0 << 16) | 16u;  // addiu $a0, $a0, 16
-  auto bv_nofuse = make_arch_code_view(psp, 0x08804200, {
-      lvl_q(REG_A0, 0x00, 12),
-      clobber_a0,
-      lvr_q(REG_A0, 0x00, 0),
-      jr_ra(),
-      0u,
-  });
+  auto bv_nofuse = make_arch_code_view(psp, 0x08804200,
+                                       {
+                                           lvl_q(REG_A0, 0x00, 12),
+                                           clobber_a0,
+                                           lvr_q(REG_A0, 0x00, 0),
+                                           jr_ra(),
+                                           0u,
+                                       });
   auto funcs_nofuse = bv_nofuse->GetAnalysisFunctionList();
   REQUIRE(funcs_nofuse.size() == 1);
   auto f_nofuse = funcs_nofuse[0];
@@ -337,11 +340,12 @@ TEST_CASE("PSP VFPU hardening: vhtfm4 vt vector, mfvc prefix observation, clobbe
   CHECK_MSG(loads_after_clobber > 0, "lvr.q after clobbered $a0 must NOT be fused/elided into Nop");
 }
 
-TEST_CASE("PSP VFPU deep-audit: cross-block prefix propagation/elision, runtime-dirty clear, strict 0x3F/size decode") {
+TEST_CASE("PSP VFPU: cross-block prefix propagation/elision, runtime-dirty clear, strict 0x3F/size decode") {
   auto psp = Architecture::GetByName("psp-allegrex");
   REQUIRE(psp != nullptr);
 
-  // 1) Cross-block VFPU prefix propagation & elision (requires reading PendingOutgoingEdges during AnalyzeBasicBlocks!).
+  // 1) Cross-block VFPU prefix propagation & elision (requires reading PendingOutgoingEdges during
+  // AnalyzeBasicBlocks!).
   //    0x00: bne $a0, $zero, +2 (-> 0x0C)
   //    0x04: nop
   //    0x08: addiu $a1, $a1, 1     (fallthrough merges at 0x0C; neither branch sets a prefix)
@@ -404,7 +408,8 @@ TEST_CASE("PSP VFPU deep-audit: cross-block prefix propagation/elision, runtime-
       }
     }
   }
-  CHECK_MSG(vadd_cleared_dirty_spfx, "vadd.q must clear runtime-dirty SPFX left by mtvc even when its own vpfxs was elided");
+  CHECK_MSG(vadd_cleared_dirty_spfx,
+            "vadd.q must clear runtime-dirty SPFX left by mtvc even when its own vpfxs was elided");
 
   // 3) Strict opcode 0x3F & size-bit validation: reject 0xFFFFFFFF / 0xFC000000 and invalid vbfy1.t, accept vflush.
   auto decodes = [&](uint32_t w) {

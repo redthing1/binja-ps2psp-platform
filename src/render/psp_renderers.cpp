@@ -4,173 +4,19 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <iomanip>
-#include <sstream>
 #include <string>
 #include <vector>
 
 #include "binaryninjaapi.h"
 #include "highlevelilinstruction.h"
-#include "loader/elf_common.hpp"
+#include "render/hlil_type_match.hpp"
+#include "util.hpp"
 
 using namespace BinaryNinja;
 
 namespace ps2psp::render {
 
 namespace {
-
-bool type_has_name(Type* type, const char* expected) {
-  if (!type) return false;
-  if (auto rn = type->GetRegisteredName()) {
-    if (rn->GetName().GetString() == expected) return true;
-  }
-  if (type->GetClass() == NamedTypeReferenceClass) {
-    if (auto ntr = type->GetNamedTypeReference()) {
-      if (ntr->GetName().GetString() == expected) return true;
-    }
-  }
-  return false;
-}
-
-Ref<Type> resolve_callee_func_type(const HighLevelILInstruction& call_expr) {
-  if (!call_expr.function) return nullptr;
-  HighLevelILInstruction dest;
-  if (call_expr.operation == HLIL_CALL) {
-    dest = call_expr.GetDestExpr<HLIL_CALL>();
-  } else if (call_expr.operation == HLIL_CALL_SSA) {
-    dest = call_expr.GetDestExpr<HLIL_CALL_SSA>();
-  } else if (call_expr.operation == HLIL_TAILCALL) {
-    dest = call_expr.GetDestExpr<HLIL_TAILCALL>();
-  } else {
-    return nullptr;
-  }
-
-  // First check direct constant call target -> Function::GetType() (preserves typedefs like SceResult!).
-  if (dest.operation == HLIL_CONST_PTR || dest.operation == HLIL_IMPORT) {
-    const uint64_t addr = dest.GetConstant();
-    if (auto fn = call_expr.function->GetFunction()) {
-      if (auto view = fn->GetView()) {
-        if (auto plat = fn->GetPlatform()) {
-          if (auto callee = view->GetAnalysisFunction(plat, addr)) {
-            if (auto fty = callee->GetType()) return fty;
-          }
-        }
-        auto funcs = view->GetAnalysisFunctionsForAddress(addr);
-        if (!funcs.empty() && funcs[0]) {
-          if (auto fty = funcs[0]->GetType()) return fty;
-        }
-      }
-    }
-  }
-
-  // Fallback to expression type on dest (function or pointer-to-function).
-  if (auto dt = dest.GetType().GetValue()) {
-    if (dt->GetClass() == FunctionTypeClass) return dt;
-    if (dt->GetClass() == PointerTypeClass) {
-      if (auto ct = dt->GetChildType().GetValue(); ct && ct->GetClass() == FunctionTypeClass) return ct;
-    }
-  }
-  return nullptr;
-}
-
-bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected, int depth = 0);
-
-bool ssa_var_has_type_name(HighLevelILFunction* ssa, Function* fn, const SSAVariable& sv, const char* expected,
-                           int depth) {
-  if (!ssa || !fn || depth > 4) return false;
-  if (auto vt = fn->GetVariableType(sv.var).GetValue(); vt && type_has_name(vt, expected)) return true;
-  const size_t def_idx = ssa->GetSSAVarDefinition(sv);
-  if (def_idx >= ssa->GetExprCount()) return false;
-  const auto def = ssa->GetExpr(def_idx);
-  switch (def.operation) {
-    case HLIL_VAR_INIT_SSA:
-      return expr_has_type_name(def.GetSourceExpr<HLIL_VAR_INIT_SSA>(), expected, depth + 1);
-    case HLIL_ASSIGN:
-      return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN>(), expected, depth + 1);
-    case HLIL_ASSIGN_MEM_SSA:
-      return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN_MEM_SSA>(), expected, depth + 1);
-    case HLIL_ASSIGN_UNPACK:
-      return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN_UNPACK>(), expected, depth + 1);
-    case HLIL_ASSIGN_UNPACK_MEM_SSA:
-      return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN_UNPACK_MEM_SSA>(), expected, depth + 1);
-    case HLIL_VAR_PHI: {
-      for (const auto& src_sv : def.GetSourceSSAVariables<HLIL_VAR_PHI>()) {
-        if (src_sv == sv) continue;
-        if (ssa_var_has_type_name(ssa, fn, src_sv, expected, depth + 1)) return true;
-      }
-      return false;
-    }
-    default:
-      return false;
-  }
-}
-
-bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected, int depth) {
-  if (depth > 4 || !expr.function) return false;
-  if (auto t = expr.GetType().GetValue(); t && type_has_name(t, expected)) return true;
-
-  switch (expr.operation) {
-    case HLIL_SX:
-    case HLIL_ZX:
-    case HLIL_LOW_PART:
-      return expr_has_type_name(expr.GetSourceExpr(), expected, depth + 1);
-
-    case HLIL_CALL:
-    case HLIL_CALL_SSA:
-    case HLIL_TAILCALL: {
-      if (auto fty = resolve_callee_func_type(expr)) {
-        if (auto rt = fty->GetChildType().GetValue(); rt && type_has_name(rt, expected)) return true;
-      }
-      return false;
-    }
-
-    case HLIL_VAR:
-    case HLIL_VAR_SSA: {
-      auto fn = expr.function->GetFunction();
-      if (!fn) return false;
-      const Variable var = (expr.operation == HLIL_VAR) ? expr.GetVariable<HLIL_VAR>()
-                                                        : expr.GetSSAVariable<HLIL_VAR_SSA>().var;
-      if (auto vt = fn->GetVariableType(var).GetValue(); vt && type_has_name(vt, expected)) return true;
-
-      // BN's HLIL type propagator unwraps scalar typedefs (`typedef int32_t SceResult`) on local vars.
-      // Follow SSA definitions (and PHIs) to recover the producer call/variable typedef!
-      Ref<HighLevelILFunction> ssa = expr.function->GetSSAForm();
-      if (!ssa) return false;
-      SSAVariable sv;
-      if (expr.operation == HLIL_VAR_SSA) {
-        sv = expr.GetSSAVariable<HLIL_VAR_SSA>();
-      } else {
-        const size_t ssa_idx = expr.function->GetSSAExprIndex(expr.exprIndex);
-        if (ssa_idx >= ssa->GetExprCount()) return false;
-        const auto ssa_e = ssa->GetExpr(ssa_idx);
-        if (ssa_e.operation != HLIL_VAR_SSA) return false;
-        sv = ssa_e.GetSSAVariable<HLIL_VAR_SSA>();
-      }
-      return ssa_var_has_type_name(ssa, fn, sv, expected, depth + 1);
-    }
-
-    default:
-      return false;
-  }
-}
-
-bool unwrap_cast_parents(const HighLevelILInstruction& instr, HighLevelILInstruction& out_child,
-                         HighLevelILInstruction& out_parent) {
-  if (!instr.function || !instr.HasParent()) return false;
-  HighLevelILInstruction cur = instr;
-  HighLevelILInstruction parent = cur.GetParent();
-  for (int hop = 0; hop < 3 && parent.exprIndex != cur.exprIndex &&
-                    (parent.operation == HLIL_SX || parent.operation == HLIL_ZX || parent.operation == HLIL_LOW_PART);
-       ++hop) {
-    if (!parent.HasParent()) return false;
-    cur = parent;
-    parent = cur.GetParent();
-  }
-  if (parent.exprIndex == cur.exprIndex) return false;
-  out_child = cur;
-  out_parent = parent;
-  return true;
-}
 
 bool is_ordered_comparison_parent(const HighLevelILInstruction& instr) {
   HighLevelILInstruction cur, parent;
@@ -199,86 +45,6 @@ bool is_unambiguous_error_parent(const HighLevelILInstruction& instr) {
     case HLIL_CMP_NE:
     case HLIL_CASE:
       return true;
-    default:
-      return false;
-  }
-}
-
-bool parent_context_matches(const HighLevelILInstruction& instr, const char* expected) {
-  HighLevelILInstruction cur, parent;
-  if (!unwrap_cast_parents(instr, cur, parent)) return false;
-
-  switch (parent.operation) {
-    case HLIL_CMP_E:
-    case HLIL_CMP_NE:
-    case HLIL_CMP_SLT:
-    case HLIL_CMP_SGE:
-    case HLIL_CMP_SLE:
-    case HLIL_CMP_SGT:
-    case HLIL_CMP_ULT:
-    case HLIL_CMP_UGE:
-    case HLIL_CMP_ULE:
-    case HLIL_CMP_UGT: {
-      const auto left = parent.GetLeftExpr();
-      const auto right = parent.GetRightExpr();
-      if (left.exprIndex == cur.exprIndex) return expr_has_type_name(right, expected);
-      if (right.exprIndex == cur.exprIndex) return expr_has_type_name(left, expected);
-      return false;
-    }
-    case HLIL_ASSIGN: {
-      const auto dest = parent.GetDestExpr<HLIL_ASSIGN>();
-      return dest.exprIndex != cur.exprIndex && expr_has_type_name(dest, expected);
-    }
-    case HLIL_ASSIGN_MEM_SSA: {
-      const auto dest = parent.GetDestExpr<HLIL_ASSIGN_MEM_SSA>();
-      return dest.exprIndex != cur.exprIndex && expr_has_type_name(dest, expected);
-    }
-    case HLIL_VAR_INIT: {
-      const auto var = parent.GetDestVariable<HLIL_VAR_INIT>();
-      auto fn = instr.function->GetFunction();
-      if (!fn) return false;
-      auto vt = fn->GetVariableType(var).GetValue();
-      return vt && type_has_name(vt, expected);
-    }
-    case HLIL_VAR_INIT_SSA: {
-      const auto sv = parent.GetDestSSAVariable<HLIL_VAR_INIT_SSA>();
-      auto fn = instr.function->GetFunction();
-      if (!fn) return false;
-      auto vt = fn->GetVariableType(sv.var).GetValue();
-      return vt && type_has_name(vt, expected);
-    }
-    case HLIL_RET: {
-      auto fn = instr.function->GetFunction();
-      if (!fn) return false;
-      auto rt = fn->GetReturnType().GetValue();
-      return rt && type_has_name(rt, expected);
-    }
-    case HLIL_CASE: {
-      if (!parent.HasParent()) return false;
-      const auto sw = parent.GetParent();
-      if (sw.operation != HLIL_SWITCH) return false;
-      return expr_has_type_name(sw.GetConditionExpr<HLIL_SWITCH>(), expected);
-    }
-    case HLIL_CALL:
-    case HLIL_CALL_SSA:
-    case HLIL_TAILCALL: {
-      auto fty = resolve_callee_func_type(parent);
-      if (!fty) return false;
-      const auto params = fty->GetParameters();
-      const auto args = parent.GetParameterExprs();
-      size_t idx = 0;
-      for (const auto& arg : args) {
-        if (arg.exprIndex == cur.exprIndex) {
-          if (idx < params.size()) {
-            auto pt = params[idx].type.GetValue();
-            return pt && type_has_name(pt, expected);
-          }
-          return false;
-        }
-        ++idx;
-      }
-      return false;
-    }
     default:
       return false;
   }
@@ -612,230 +378,449 @@ const char* lookup_sce_error_name(uint32_t code) {
 
 const char* sce_facility_name(uint32_t fac) {
   switch (fac) {
-    case 0x000: return "NULL";
-    case 0x001: return "ERRNO";
-    case 0x002: return "KERNEL";
-    case 0x008: return "REGISTRY";
-    case 0x010: return "VSH";
-    case 0x011: return "UTILITY";
-    case 0x012: return "SYSFILE";
-    case 0x013: return "MSAPP";
-    case 0x021: return "UMD";
-    case 0x022: return "MEMSTICK";
-    case 0x023: return "FLASH";
-    case 0x024: return "USB";
-    case 0x025: return "SYSCON";
-    case 0x026: return "AUDIO";
-    case 0x027: return "LFLASH";
-    case 0x028: return "LFATFS";
-    case 0x029: return "SIRCS";
-    case 0x02A: return "IRDA";
-    case 0x02B: return "POWER";
-    case 0x02C: return "AUDIOROUTING";
-    case 0x02D: return "MEDIASYNC";
-    case 0x03F: return "PERIPH";
-    case 0x041: return "NETWORK";
-    case 0x042: return "SAS";
-    case 0x043: return "HTTP";
-    case 0x044: return "WAVE";
-    case 0x045: return "SND";
-    case 0x046: return "FONT";
-    case 0x047: return "P3DA";
-    case 0x050: return "MAGICGATE";
-    case 0x051: return "CPHIO";
-    case 0x052: return "OPENPSID";
-    case 0x053: return "DNAS";
-    case 0x054: return "MTP";
-    case 0x055: return "NP";
-    case 0x056: return "GAMEUPDATE";
-    case 0x057: return "FMAC";
-    case 0x058: return "FACE";
-    case 0x05F: return "LIBRARY";
-    case 0x061: return "MPEG";
-    case 0x062: return "AVC";
-    case 0x063: return "ATRAC";
-    case 0x064: return "ASF";
-    case 0x065: return "JPEG";
-    case 0x066: return "AVI";
-    case 0x067: return "MP3";
-    case 0x068: return "G729";
-    case 0x069: return "AAC";
-    case 0x07F: return "CODEC";
-    default: return nullptr;
+    case 0x000:
+      return "NULL";
+    case 0x001:
+      return "ERRNO";
+    case 0x002:
+      return "KERNEL";
+    case 0x008:
+      return "REGISTRY";
+    case 0x010:
+      return "VSH";
+    case 0x011:
+      return "UTILITY";
+    case 0x012:
+      return "SYSFILE";
+    case 0x013:
+      return "MSAPP";
+    case 0x021:
+      return "UMD";
+    case 0x022:
+      return "MEMSTICK";
+    case 0x023:
+      return "FLASH";
+    case 0x024:
+      return "USB";
+    case 0x025:
+      return "SYSCON";
+    case 0x026:
+      return "AUDIO";
+    case 0x027:
+      return "LFLASH";
+    case 0x028:
+      return "LFATFS";
+    case 0x029:
+      return "SIRCS";
+    case 0x02A:
+      return "IRDA";
+    case 0x02B:
+      return "POWER";
+    case 0x02C:
+      return "AUDIOROUTING";
+    case 0x02D:
+      return "MEDIASYNC";
+    case 0x03F:
+      return "PERIPH";
+    case 0x041:
+      return "NETWORK";
+    case 0x042:
+      return "SAS";
+    case 0x043:
+      return "HTTP";
+    case 0x044:
+      return "WAVE";
+    case 0x045:
+      return "SND";
+    case 0x046:
+      return "FONT";
+    case 0x047:
+      return "P3DA";
+    case 0x050:
+      return "MAGICGATE";
+    case 0x051:
+      return "CPHIO";
+    case 0x052:
+      return "OPENPSID";
+    case 0x053:
+      return "DNAS";
+    case 0x054:
+      return "MTP";
+    case 0x055:
+      return "NP";
+    case 0x056:
+      return "GAMEUPDATE";
+    case 0x057:
+      return "FMAC";
+    case 0x058:
+      return "FACE";
+    case 0x05F:
+      return "LIBRARY";
+    case 0x061:
+      return "MPEG";
+    case 0x062:
+      return "AVC";
+    case 0x063:
+      return "ATRAC";
+    case 0x064:
+      return "ASF";
+    case 0x065:
+      return "JPEG";
+    case 0x066:
+      return "AVI";
+    case 0x067:
+      return "MP3";
+    case 0x068:
+      return "G729";
+    case 0x069:
+      return "AAC";
+    case 0x07F:
+      return "CODEC";
+    default:
+      return nullptr;
   }
 }
 
 const char* ge_cmd_name(uint8_t cmd) {
   switch (cmd) {
-    case 0x00: return "NOP";
-    case 0x01: return "VADDR";
-    case 0x02: return "IADDR";
-    case 0x04: return "PRIM";
-    case 0x05: return "BEZIER";
-    case 0x06: return "SPLINE";
-    case 0x07: return "BBOX";
-    case 0x08: return "JUMP";
-    case 0x09: return "BJUMP";
-    case 0x0A: return "CALL";
-    case 0x0B: return "RET";
-    case 0x0C: return "END";
-    case 0x0E: return "SIGNAL";
-    case 0x0F: return "FINISH";
-    case 0x10: return "BASE";
-    case 0x12: return "VTYPE";
-    case 0x13: return "OFFSET_ADDR";
-    case 0x14: return "ORIGIN";
-    case 0x15: return "REGION1";
-    case 0x16: return "REGION2";
-    case 0x17: return "LIGHTING_ENABLE";
-    case 0x18: return "LIGHT_ENABLE0";
-    case 0x19: return "LIGHT_ENABLE1";
-    case 0x1A: return "LIGHT_ENABLE2";
-    case 0x1B: return "LIGHT_ENABLE3";
-    case 0x1C: return "DEPTH_CLIP_ENABLE";
-    case 0x1D: return "CULL_FACE_ENABLE";
-    case 0x1E: return "TEXTURE_ENABLE";
-    case 0x1F: return "FOG_ENABLE";
-    case 0x20: return "DITHER_ENABLE";
-    case 0x21: return "ALPHA_BLEND_ENABLE";
-    case 0x22: return "ALPHA_TEST_ENABLE";
-    case 0x23: return "Z_TEST_ENABLE";
-    case 0x24: return "STENCIL_TEST_ENABLE";
-    case 0x25: return "ANTI_ALIAS_ENABLE";
-    case 0x26: return "PATCH_CULL_ENABLE";
-    case 0x27: return "COLOR_TEST_ENABLE";
-    case 0x28: return "LOGIC_OP_ENABLE";
-    case 0x2A: return "BONE_MATRIX_NUM";
-    case 0x2B: return "BONE_MATRIX_DATA";
-    case 0x2C: return "MORPH_WEIGHT0";
-    case 0x2D: return "MORPH_WEIGHT1";
-    case 0x2E: return "MORPH_WEIGHT2";
-    case 0x2F: return "MORPH_WEIGHT3";
-    case 0x30: return "MORPH_WEIGHT4";
-    case 0x31: return "MORPH_WEIGHT5";
-    case 0x32: return "MORPH_WEIGHT6";
-    case 0x33: return "MORPH_WEIGHT7";
-    case 0x36: return "PATCH_DIVISION";
-    case 0x37: return "PATCH_PRIMITIVE";
-    case 0x38: return "PATCH_FACING";
-    case 0x3A: return "WORLD_MATRIX_NUM";
-    case 0x3B: return "WORLD_MATRIX_DATA";
-    case 0x3C: return "VIEW_MATRIX_NUM";
-    case 0x3D: return "VIEW_MATRIX_DATA";
-    case 0x3E: return "PROJ_MATRIX_NUM";
-    case 0x3F: return "PROJ_MATRIX_DATA";
-    case 0x40: return "TGEN_MATRIX_NUM";
-    case 0x41: return "TGEN_MATRIX_DATA";
-    case 0x42: return "VIEWPORT_X_SCALE";
-    case 0x43: return "VIEWPORT_Y_SCALE";
-    case 0x44: return "VIEWPORT_Z_SCALE";
-    case 0x45: return "VIEWPORT_X_CENTER";
-    case 0x46: return "VIEWPORT_Y_CENTER";
-    case 0x47: return "VIEWPORT_Z_CENTER";
-    case 0x48: return "TEX_SCALE_U";
-    case 0x49: return "TEX_SCALE_V";
-    case 0x4A: return "TEX_OFFSET_U";
-    case 0x4B: return "TEX_OFFSET_V";
-    case 0x4C: return "OFFSET_X";
-    case 0x4D: return "OFFSET_Y";
-    case 0x50: return "SHADE_MODE";
-    case 0x51: return "NORMAL_REVERSE";
-    case 0x53: return "MATERIAL_COLOR";
-    case 0x54: return "MATERIAL_EMISSIVE";
-    case 0x55: return "AMBIENT_COLOR";
-    case 0x56: return "MATERIAL_DIFFUSE";
-    case 0x57: return "MATERIAL_SPECULAR";
-    case 0x58: return "AMBIENT_ALPHA";
-    case 0x5B: return "MATERIAL_SPECULAR_COEF";
-    case 0x5C: return "AMBIENT_LIGHT_COLOR";
-    case 0x5D: return "AMBIENT_LIGHT_ALPHA";
-    case 0x5E: return "LIGHT_MODE";
-    case 0x5F: return "LIGHT_TYPE0";
-    case 0x60: return "LIGHT_TYPE1";
-    case 0x61: return "LIGHT_TYPE2";
-    case 0x62: return "LIGHT_TYPE3";
-    case 0x9B: return "CULL";
-    case 0x9C: return "FRAME_BUF_PTR";
-    case 0x9D: return "FRAME_BUF_WIDTH";
-    case 0x9E: return "Z_BUF_PTR";
-    case 0x9F: return "Z_BUF_WIDTH";
-    case 0xA0: return "TEX_ADDR0";
-    case 0xA1: return "TEX_ADDR1";
-    case 0xA2: return "TEX_ADDR2";
-    case 0xA3: return "TEX_ADDR3";
-    case 0xA4: return "TEX_ADDR4";
-    case 0xA5: return "TEX_ADDR5";
-    case 0xA6: return "TEX_ADDR6";
-    case 0xA7: return "TEX_ADDR7";
-    case 0xA8: return "TEX_BUF_WIDTH0";
-    case 0xA9: return "TEX_BUF_WIDTH1";
-    case 0xAA: return "TEX_BUF_WIDTH2";
-    case 0xAB: return "TEX_BUF_WIDTH3";
-    case 0xAC: return "TEX_BUF_WIDTH4";
-    case 0xAD: return "TEX_BUF_WIDTH5";
-    case 0xAE: return "TEX_BUF_WIDTH6";
-    case 0xAF: return "TEX_BUF_WIDTH7";
-    case 0xB0: return "CLUT_BUF_PTR";
-    case 0xB1: return "CLUT_BUF_WIDTH";
-    case 0xB2: return "TRANSFER_SRC";
-    case 0xB3: return "TRANSFER_SRC_W";
-    case 0xB4: return "TRANSFER_DST";
-    case 0xB5: return "TRANSFER_DST_W";
-    case 0xB8: return "TEX_SIZE0";
-    case 0xB9: return "TEX_SIZE1";
-    case 0xBA: return "TEX_SIZE2";
-    case 0xBB: return "TEX_SIZE3";
-    case 0xBC: return "TEX_SIZE4";
-    case 0xBD: return "TEX_SIZE5";
-    case 0xBE: return "TEX_SIZE6";
-    case 0xBF: return "TEX_SIZE7";
-    case 0xC0: return "TEX_MAP_MODE";
-    case 0xC1: return "TEX_SHADE_MAPPING";
-    case 0xC2: return "TEX_MODE";
-    case 0xC3: return "TEX_FORMAT";
-    case 0xC4: return "CLUT_LOAD";
-    case 0xC5: return "CLUT_FORMAT";
-    case 0xC6: return "TEX_FILTER";
-    case 0xC7: return "TEX_WRAP";
-    case 0xC8: return "TEX_LEVEL";
-    case 0xC9: return "TEX_FUNC";
-    case 0xCA: return "TEX_ENV_COLOR";
-    case 0xCB: return "TEX_FLUSH";
-    case 0xCC: return "TEX_SYNC";
-    case 0xCD: return "FOG1";
-    case 0xCE: return "FOG2";
-    case 0xCF: return "FOG_COLOR";
-    case 0xD0: return "TEX_LOD_SLOPE";
-    case 0xD2: return "FRAMEBUF_PIX_FORMAT";
-    case 0xD3: return "CLEAR_MODE";
-    case 0xD4: return "SCISSOR1";
-    case 0xD5: return "SCISSOR2";
-    case 0xD6: return "MIN_Z";
-    case 0xD7: return "MAX_Z";
-    case 0xD8: return "COLOR_TEST";
-    case 0xD9: return "COLOR_REF";
-    case 0xDA: return "COLOR_TESTMASK";
-    case 0xDB: return "ALPHA_TEST";
-    case 0xDC: return "STENCIL_TEST";
-    case 0xDD: return "STENCIL_OP";
-    case 0xDE: return "Z_TEST";
-    case 0xDF: return "BLEND_MODE";
-    case 0xE0: return "BLEND_FIXED_A";
-    case 0xE1: return "BLEND_FIXED_B";
-    case 0xE2: return "DITH0";
-    case 0xE3: return "DITH1";
-    case 0xE4: return "DITH2";
-    case 0xE5: return "DITH3";
-    case 0xE6: return "LOGIC_OP";
-    case 0xE7: return "Z_MASK";
-    case 0xE8: return "MASK_COLOR";
-    case 0xE9: return "MASK_ALPHA";
-    case 0xEA: return "TRANSFER_START";
-    case 0xEB: return "TRANSFER_SRC_OFFSET";
-    case 0xEC: return "TRANSFER_DST_OFFSET";
-    case 0xED: return "TRANSFER_FORMAT";
-    case 0xEE: return "TRANSFER_SIZE";
-    default: return nullptr;
+    case 0x00:
+      return "NOP";
+    case 0x01:
+      return "VADDR";
+    case 0x02:
+      return "IADDR";
+    case 0x04:
+      return "PRIM";
+    case 0x05:
+      return "BEZIER";
+    case 0x06:
+      return "SPLINE";
+    case 0x07:
+      return "BBOX";
+    case 0x08:
+      return "JUMP";
+    case 0x09:
+      return "BJUMP";
+    case 0x0A:
+      return "CALL";
+    case 0x0B:
+      return "RET";
+    case 0x0C:
+      return "END";
+    case 0x0E:
+      return "SIGNAL";
+    case 0x0F:
+      return "FINISH";
+    case 0x10:
+      return "BASE";
+    case 0x12:
+      return "VTYPE";
+    case 0x13:
+      return "OFFSET_ADDR";
+    case 0x14:
+      return "ORIGIN";
+    case 0x15:
+      return "REGION1";
+    case 0x16:
+      return "REGION2";
+    case 0x17:
+      return "LIGHTING_ENABLE";
+    case 0x18:
+      return "LIGHT_ENABLE0";
+    case 0x19:
+      return "LIGHT_ENABLE1";
+    case 0x1A:
+      return "LIGHT_ENABLE2";
+    case 0x1B:
+      return "LIGHT_ENABLE3";
+    case 0x1C:
+      return "DEPTH_CLIP_ENABLE";
+    case 0x1D:
+      return "CULL_FACE_ENABLE";
+    case 0x1E:
+      return "TEXTURE_ENABLE";
+    case 0x1F:
+      return "FOG_ENABLE";
+    case 0x20:
+      return "DITHER_ENABLE";
+    case 0x21:
+      return "ALPHA_BLEND_ENABLE";
+    case 0x22:
+      return "ALPHA_TEST_ENABLE";
+    case 0x23:
+      return "Z_TEST_ENABLE";
+    case 0x24:
+      return "STENCIL_TEST_ENABLE";
+    case 0x25:
+      return "ANTI_ALIAS_ENABLE";
+    case 0x26:
+      return "PATCH_CULL_ENABLE";
+    case 0x27:
+      return "COLOR_TEST_ENABLE";
+    case 0x28:
+      return "LOGIC_OP_ENABLE";
+    case 0x2A:
+      return "BONE_MATRIX_NUM";
+    case 0x2B:
+      return "BONE_MATRIX_DATA";
+    case 0x2C:
+      return "MORPH_WEIGHT0";
+    case 0x2D:
+      return "MORPH_WEIGHT1";
+    case 0x2E:
+      return "MORPH_WEIGHT2";
+    case 0x2F:
+      return "MORPH_WEIGHT3";
+    case 0x30:
+      return "MORPH_WEIGHT4";
+    case 0x31:
+      return "MORPH_WEIGHT5";
+    case 0x32:
+      return "MORPH_WEIGHT6";
+    case 0x33:
+      return "MORPH_WEIGHT7";
+    case 0x36:
+      return "PATCH_DIVISION";
+    case 0x37:
+      return "PATCH_PRIMITIVE";
+    case 0x38:
+      return "PATCH_FACING";
+    case 0x3A:
+      return "WORLD_MATRIX_NUM";
+    case 0x3B:
+      return "WORLD_MATRIX_DATA";
+    case 0x3C:
+      return "VIEW_MATRIX_NUM";
+    case 0x3D:
+      return "VIEW_MATRIX_DATA";
+    case 0x3E:
+      return "PROJ_MATRIX_NUM";
+    case 0x3F:
+      return "PROJ_MATRIX_DATA";
+    case 0x40:
+      return "TGEN_MATRIX_NUM";
+    case 0x41:
+      return "TGEN_MATRIX_DATA";
+    case 0x42:
+      return "VIEWPORT_X_SCALE";
+    case 0x43:
+      return "VIEWPORT_Y_SCALE";
+    case 0x44:
+      return "VIEWPORT_Z_SCALE";
+    case 0x45:
+      return "VIEWPORT_X_CENTER";
+    case 0x46:
+      return "VIEWPORT_Y_CENTER";
+    case 0x47:
+      return "VIEWPORT_Z_CENTER";
+    case 0x48:
+      return "TEX_SCALE_U";
+    case 0x49:
+      return "TEX_SCALE_V";
+    case 0x4A:
+      return "TEX_OFFSET_U";
+    case 0x4B:
+      return "TEX_OFFSET_V";
+    case 0x4C:
+      return "OFFSET_X";
+    case 0x4D:
+      return "OFFSET_Y";
+    case 0x50:
+      return "SHADE_MODE";
+    case 0x51:
+      return "NORMAL_REVERSE";
+    case 0x53:
+      return "MATERIAL_COLOR";
+    case 0x54:
+      return "MATERIAL_EMISSIVE";
+    case 0x55:
+      return "AMBIENT_COLOR";
+    case 0x56:
+      return "MATERIAL_DIFFUSE";
+    case 0x57:
+      return "MATERIAL_SPECULAR";
+    case 0x58:
+      return "AMBIENT_ALPHA";
+    case 0x5B:
+      return "MATERIAL_SPECULAR_COEF";
+    case 0x5C:
+      return "AMBIENT_LIGHT_COLOR";
+    case 0x5D:
+      return "AMBIENT_LIGHT_ALPHA";
+    case 0x5E:
+      return "LIGHT_MODE";
+    case 0x5F:
+      return "LIGHT_TYPE0";
+    case 0x60:
+      return "LIGHT_TYPE1";
+    case 0x61:
+      return "LIGHT_TYPE2";
+    case 0x62:
+      return "LIGHT_TYPE3";
+    case 0x9B:
+      return "CULL";
+    case 0x9C:
+      return "FRAME_BUF_PTR";
+    case 0x9D:
+      return "FRAME_BUF_WIDTH";
+    case 0x9E:
+      return "Z_BUF_PTR";
+    case 0x9F:
+      return "Z_BUF_WIDTH";
+    case 0xA0:
+      return "TEX_ADDR0";
+    case 0xA1:
+      return "TEX_ADDR1";
+    case 0xA2:
+      return "TEX_ADDR2";
+    case 0xA3:
+      return "TEX_ADDR3";
+    case 0xA4:
+      return "TEX_ADDR4";
+    case 0xA5:
+      return "TEX_ADDR5";
+    case 0xA6:
+      return "TEX_ADDR6";
+    case 0xA7:
+      return "TEX_ADDR7";
+    case 0xA8:
+      return "TEX_BUF_WIDTH0";
+    case 0xA9:
+      return "TEX_BUF_WIDTH1";
+    case 0xAA:
+      return "TEX_BUF_WIDTH2";
+    case 0xAB:
+      return "TEX_BUF_WIDTH3";
+    case 0xAC:
+      return "TEX_BUF_WIDTH4";
+    case 0xAD:
+      return "TEX_BUF_WIDTH5";
+    case 0xAE:
+      return "TEX_BUF_WIDTH6";
+    case 0xAF:
+      return "TEX_BUF_WIDTH7";
+    case 0xB0:
+      return "CLUT_BUF_PTR";
+    case 0xB1:
+      return "CLUT_BUF_WIDTH";
+    case 0xB2:
+      return "TRANSFER_SRC";
+    case 0xB3:
+      return "TRANSFER_SRC_W";
+    case 0xB4:
+      return "TRANSFER_DST";
+    case 0xB5:
+      return "TRANSFER_DST_W";
+    case 0xB8:
+      return "TEX_SIZE0";
+    case 0xB9:
+      return "TEX_SIZE1";
+    case 0xBA:
+      return "TEX_SIZE2";
+    case 0xBB:
+      return "TEX_SIZE3";
+    case 0xBC:
+      return "TEX_SIZE4";
+    case 0xBD:
+      return "TEX_SIZE5";
+    case 0xBE:
+      return "TEX_SIZE6";
+    case 0xBF:
+      return "TEX_SIZE7";
+    case 0xC0:
+      return "TEX_MAP_MODE";
+    case 0xC1:
+      return "TEX_SHADE_MAPPING";
+    case 0xC2:
+      return "TEX_MODE";
+    case 0xC3:
+      return "TEX_FORMAT";
+    case 0xC4:
+      return "CLUT_LOAD";
+    case 0xC5:
+      return "CLUT_FORMAT";
+    case 0xC6:
+      return "TEX_FILTER";
+    case 0xC7:
+      return "TEX_WRAP";
+    case 0xC8:
+      return "TEX_LEVEL";
+    case 0xC9:
+      return "TEX_FUNC";
+    case 0xCA:
+      return "TEX_ENV_COLOR";
+    case 0xCB:
+      return "TEX_FLUSH";
+    case 0xCC:
+      return "TEX_SYNC";
+    case 0xCD:
+      return "FOG1";
+    case 0xCE:
+      return "FOG2";
+    case 0xCF:
+      return "FOG_COLOR";
+    case 0xD0:
+      return "TEX_LOD_SLOPE";
+    case 0xD2:
+      return "FRAMEBUF_PIX_FORMAT";
+    case 0xD3:
+      return "CLEAR_MODE";
+    case 0xD4:
+      return "SCISSOR1";
+    case 0xD5:
+      return "SCISSOR2";
+    case 0xD6:
+      return "MIN_Z";
+    case 0xD7:
+      return "MAX_Z";
+    case 0xD8:
+      return "COLOR_TEST";
+    case 0xD9:
+      return "COLOR_REF";
+    case 0xDA:
+      return "COLOR_TESTMASK";
+    case 0xDB:
+      return "ALPHA_TEST";
+    case 0xDC:
+      return "STENCIL_TEST";
+    case 0xDD:
+      return "STENCIL_OP";
+    case 0xDE:
+      return "Z_TEST";
+    case 0xDF:
+      return "BLEND_MODE";
+    case 0xE0:
+      return "BLEND_FIXED_A";
+    case 0xE1:
+      return "BLEND_FIXED_B";
+    case 0xE2:
+      return "DITH0";
+    case 0xE3:
+      return "DITH1";
+    case 0xE4:
+      return "DITH2";
+    case 0xE5:
+      return "DITH3";
+    case 0xE6:
+      return "LOGIC_OP";
+    case 0xE7:
+      return "Z_MASK";
+    case 0xE8:
+      return "MASK_COLOR";
+    case 0xE9:
+      return "MASK_ALPHA";
+    case 0xEA:
+      return "TRANSFER_START";
+    case 0xEB:
+      return "TRANSFER_SRC_OFFSET";
+    case 0xEC:
+      return "TRANSFER_DST_OFFSET";
+    case 0xED:
+      return "TRANSFER_FORMAT";
+    case 0xEE:
+      return "TRANSFER_SIZE";
+    default:
+      return nullptr;
   }
 }
 
@@ -849,13 +834,12 @@ class SceResultRenderer final : public ConstantRenderer {
     return type->GetClass() == IntegerTypeClass && type->GetWidth() == 4;
   }
 
-  bool RenderConstant(const HighLevelILInstruction& instr, Type* type, int64_t val,
-                      HighLevelILTokenEmitter& tokens, DisassemblySettings*,
-                      BNOperatorPrecedence) override {
+  bool RenderConstant(const HighLevelILInstruction& instr, Type* type, int64_t val, HighLevelILTokenEmitter& tokens,
+                      DisassemblySettings*, BNOperatorPrecedence) override {
     if (!is_psp_hlil_func(instr.function)) return false;
     const uint32_t u = static_cast<uint32_t>(val);
     const bool explicit_type = type_has_name(type, "SceResult");
-    const bool ctx_match = explicit_type || parent_context_matches(instr, "SceResult");
+    const bool ctx_match = explicit_type || parent_context_matches(instr, "SceResult", true);
 
     if (u == 0) {
       // Never render ordered sign checks (`res < 0`, `res >= 0`) as `res < SCE_ERROR_OK`.
@@ -874,9 +858,9 @@ class SceResultRenderer final : public ConstantRenderer {
 
     if (!ctx_match) return false;
 
-    // Only format structured SCE errors when bit 31 (Error) is set, reserved bits [29:28] == 0,
+    // Only format structured SCE errors when bit 31 (Error) is set, bits [30:28] == 0,
     // and value is not the bare sign bit 0x80000000.
-    if ((u & 0xB0000000u) != 0x80000000u || u == 0x80000000u) return false;
+    if ((u & 0xF0000000u) != 0x80000000u || u == 0x80000000u) return false;
 
     const uint32_t fac = (u >> 16) & 0x0FFFu;
     const uint32_t code = u & 0xFFFFu;
@@ -911,9 +895,8 @@ class PspGeCmdRenderer final : public ConstantRenderer {
     return type->GetClass() == IntegerTypeClass && type->GetWidth() == 4;
   }
 
-  bool RenderConstant(const HighLevelILInstruction& instr, Type* type, int64_t val,
-                      HighLevelILTokenEmitter& tokens, DisassemblySettings*,
-                      BNOperatorPrecedence) override {
+  bool RenderConstant(const HighLevelILInstruction& instr, Type* type, int64_t val, HighLevelILTokenEmitter& tokens,
+                      DisassemblySettings*, BNOperatorPrecedence) override {
     if (!is_psp_hlil_func(instr.function)) return false;
     if (!type_has_name(type, "PspGeCmd") && !parent_context_matches(instr, "PspGeCmd")) {
       return false;
@@ -946,32 +929,32 @@ class PspGeCmdRenderer final : public ConstantRenderer {
 
 class SceModuleInfoDataRenderer final : public DataRenderer {
  public:
-  bool IsValidForData(BinaryView*, uint64_t, Type* type,
-                      std::vector<std::pair<Type*, size_t>>& context) override {
+  bool IsValidForData(BinaryView*, uint64_t, Type* type, std::vector<std::pair<Type*, size_t>>& context) override {
     return DataRenderer::IsStructOfTypeName(type, "SceModuleInfo", context);
   }
 
-  std::vector<DisassemblyTextLine> GetLinesForData(
-      BinaryView* data, uint64_t addr, Type*, const std::vector<InstructionTextToken>& prefix,
-      size_t, std::vector<std::pair<Type*, size_t>>&, const std::string&) override {
+  std::vector<DisassemblyTextLine> GetLinesForData(BinaryView* data, uint64_t addr, Type*,
+                                                   const std::vector<InstructionTextToken>& prefix, size_t,
+                                                   std::vector<std::pair<Type*, size_t>>&,
+                                                   const std::string&) override {
     uint8_t b[52];
     if (!data || data->Read(b, addr, sizeof(b)) < sizeof(b)) return {};
 
-    const uint16_t attr = loader::rd_u16_le(b + 0);
+    const uint16_t attr = rd_u16_le(b + 0);
     const uint8_t v_min = b[2];
     const uint8_t v_maj = b[3];
     const void* nul = std::memchr(b + 4, '\0', 28);
     const std::string name(reinterpret_cast<const char*>(b + 4),
                            nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - (b + 4)) : 28u);
-    const uint32_t gp = loader::rd_u32_le(b + 0x20);
-    const uint32_t ent_top = loader::rd_u32_le(b + 0x24);
-    const uint32_t ent_end = loader::rd_u32_le(b + 0x28);
-    const uint32_t stub_top = loader::rd_u32_le(b + 0x2C);
-    const uint32_t stub_end = loader::rd_u32_le(b + 0x30);
+    const uint32_t gp = rd_u32_le(b + 0x20);
+    const uint32_t ent_top = rd_u32_le(b + 0x24);
+    const uint32_t ent_end = rd_u32_le(b + 0x28);
+    const uint32_t stub_top = rd_u32_le(b + 0x2C);
+    const uint32_t stub_end = rd_u32_le(b + 0x30);
 
     char tail[160];
-    std::snprintf(tail, sizeof(tail), " v%u.%u [%s] gp=0x%08x ent=0x%08x..0x%08x stub=0x%08x..0x%08x",
-                  v_maj, v_min, (attr & 0x1000u) ? "kernel" : "user", gp, ent_top, ent_end, stub_top, stub_end);
+    std::snprintf(tail, sizeof(tail), " v%u.%u [%s] gp=0x%08x ent=0x%08x..0x%08x stub=0x%08x..0x%08x", v_maj, v_min,
+                  (attr & 0x1000u) ? "kernel" : "user", gp, ent_top, ent_end, stub_top, stub_end);
 
     DisassemblyTextLine line;
     line.addr = addr;

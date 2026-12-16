@@ -71,30 +71,29 @@ inline int run_all(const std::string& filter = {}) {
 #define PP_CONCAT_IMPL(a, b) a##b
 #define PP_CONCAT(a, b) PP_CONCAT_IMPL(a, b)
 
-#define TEST_CASE(name_str)                                                                    \
-  static void PP_CONCAT(pp_test_fn_, __LINE__)();                                              \
-  static ::ps2psp::test::Registrar PP_CONCAT(pp_test_reg_, __LINE__)(                          \
-      name_str, PP_CONCAT(pp_test_fn_, __LINE__));                                             \
+#define TEST_CASE(name_str)                                                                                       \
+  static void PP_CONCAT(pp_test_fn_, __LINE__)();                                                                 \
+  static ::ps2psp::test::Registrar PP_CONCAT(pp_test_reg_, __LINE__)(name_str, PP_CONCAT(pp_test_fn_, __LINE__)); \
   static void PP_CONCAT(pp_test_fn_, __LINE__)()
 
-#define CHECK(expr)                                                                            \
-  do {                                                                                         \
-    if (!(expr)) ::ps2psp::test::record_failure(__FILE__, __LINE__, #expr);                    \
+#define CHECK(expr)                                                         \
+  do {                                                                      \
+    if (!(expr)) ::ps2psp::test::record_failure(__FILE__, __LINE__, #expr); \
   } while (0)
 
-#define CHECK_MSG(expr, msg)                                                                   \
-  do {                                                                                         \
-    if (!(expr)) {                                                                             \
-      std::ostringstream _pp_oss;                                                              \
-      _pp_oss << msg;                                                                          \
-      ::ps2psp::test::record_failure(__FILE__, __LINE__, #expr, _pp_oss.str());                \
-    }                                                                                          \
+#define CHECK_MSG(expr, msg)                                                    \
+  do {                                                                          \
+    if (!(expr)) {                                                              \
+      std::ostringstream _pp_oss;                                               \
+      _pp_oss << msg;                                                           \
+      ::ps2psp::test::record_failure(__FILE__, __LINE__, #expr, _pp_oss.str()); \
+    }                                                                           \
   } while (0)
 
-#define REQUIRE(expr)                                                                          \
-  do {                                                                                         \
-    if (!(expr)) {                                                                             \
-      ::ps2psp::test::record_failure(__FILE__, __LINE__, #expr);                               \
-      throw ::ps2psp::test::RequireFailed(#expr);                                              \
-    }                                                                                          \
+#define REQUIRE(expr)                                            \
+  do {                                                           \
+    if (!(expr)) {                                               \
+      ::ps2psp::test::record_failure(__FILE__, __LINE__, #expr); \
+      throw ::ps2psp::test::RequireFailed(#expr);                \
+    }                                                            \
   } while (0)

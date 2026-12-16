@@ -3,14 +3,13 @@
 #include <string>
 
 #include "mips/vfpu_types.hpp"
+#include "util.hpp"
 
 using namespace BinaryNinja;
 
 namespace ps2psp::mips {
 
 namespace {
-
-constexpr int32_t sext16(uint32_t v) { return static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFFu)); }
 
 constexpr uint64_t branch_target(uint64_t addr, int32_t simm) {
   return static_cast<uint64_t>(static_cast<int64_t>(addr) + 4 + (static_cast<int64_t>(simm) << 2));
@@ -19,10 +18,14 @@ constexpr uint64_t branch_target(uint64_t addr, int32_t simm) {
 VfpuSize decode_vec_size(uint32_t w) {
   const uint32_t bits = (((w >> 15) & 1u) << 1) | ((w >> 7) & 1u);
   switch (bits) {
-    case 0: return VfpuSize::S;
-    case 1: return VfpuSize::P;
-    case 2: return VfpuSize::T;
-    default: return VfpuSize::Q;
+    case 0:
+      return VfpuSize::S;
+    case 1:
+      return VfpuSize::P;
+    case 2:
+      return VfpuSize::T;
+    default:
+      return VfpuSize::Q;
   }
 }
 
@@ -36,19 +39,6 @@ VfpuSize half_size(VfpuSize sz) {
   return VfpuSize::S;
 }
 
-std::string hex_s32(int32_t v) {
-  char buf[32];
-  if (v < 0) std::snprintf(buf, sizeof(buf), "-0x%x", static_cast<uint32_t>(-static_cast<int64_t>(v)));
-  else std::snprintf(buf, sizeof(buf), "0x%x", static_cast<uint32_t>(v));
-  return buf;
-}
-
-std::string hex_addr(uint64_t v) {
-  char buf[32];
-  std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
-  return buf;
-}
-
 void emit_mnem(std::vector<InstructionTextToken>& t, const std::string& m) {
   t.emplace_back(InstructionToken, m);
   const size_t pad = (m.size() < 10) ? (10 - m.size()) : 1;
@@ -59,17 +49,15 @@ void emit_sep(std::vector<InstructionTextToken>& t) { t.emplace_back(OperandSepa
 
 const char* vcst_name(uint8_t id) {
   static constexpr const char* kNames[20] = {
-      "0",       "MaxFloat", "Sqrt(2)", "Sqrt(1/2)", "2/Sqrt(PI)", "2/PI",   "1/PI",
-      "PI/4",    "PI/2",     "PI",      "e",         "Log2(e)",    "Log10(e)","ln(2)",
-      "ln(10)",  "2*PI",     "PI/6",    "Log10(2)",  "Log2(10)",   "Sqrt(3)/2",
+      "0", "MaxFloat", "Sqrt(2)",  "Sqrt(1/2)", "2/Sqrt(PI)", "2/PI", "1/PI", "PI/4",     "PI/2",     "PI",
+      "e", "Log2(e)",  "Log10(e)", "ln(2)",     "ln(10)",     "2*PI", "PI/6", "Log10(2)", "Log2(10)", "Sqrt(3)/2",
   };
   return (id < 20) ? kNames[id] : "?";
 }
 
 const char* vcmp_cond_name(uint8_t c) {
   static constexpr const char* kNames[16] = {
-      "FL", "EQ", "LT", "LE", "TR", "NE", "GE", "GT",
-      "EZ", "EN", "EI", "ES", "NZ", "NN", "NI", "NS",
+      "FL", "EQ", "LT", "LE", "TR", "NE", "GE", "GT", "EZ", "EN", "EI", "ES", "NZ", "NN", "NI", "NS",
   };
   return kNames[c & 15u];
 }
@@ -85,10 +73,19 @@ std::array<uint32_t, 4> vfpu_vec_regs(uint8_t reg7, VfpuSize sz) {
   const uint32_t n = static_cast<uint32_t>(sz);
 
   switch (sz) {
-    case VfpuSize::S: transpose = 0; row = (reg7 >> 5) & 3u; break;
-    case VfpuSize::P: row = (reg7 >> 5) & 2u; break;
-    case VfpuSize::T: row = (reg7 >> 6) & 1u; break;
-    case VfpuSize::Q: row = (reg7 >> 5) & 2u; break;
+    case VfpuSize::S:
+      transpose = 0;
+      row = (reg7 >> 5) & 3u;
+      break;
+    case VfpuSize::P:
+      row = (reg7 >> 5) & 2u;
+      break;
+    case VfpuSize::T:
+      row = (reg7 >> 6) & 1u;
+      break;
+    case VfpuSize::Q:
+      row = (reg7 >> 5) & 2u;
+      break;
   }
 
   for (uint32_t i = 0; i < n; ++i) {
@@ -111,10 +108,19 @@ std::array<uint32_t, 16> vfpu_mtx_regs(uint8_t reg7, VfpuSize sz) {
   const uint32_t side = static_cast<uint32_t>(sz);
 
   switch (sz) {
-    case VfpuSize::S: transpose = 0; row = (reg7 >> 5) & 3u; break;
-    case VfpuSize::P: row = (reg7 >> 5) & 2u; break;
-    case VfpuSize::T: row = (reg7 >> 6) & 1u; break;
-    case VfpuSize::Q: row = (reg7 >> 5) & 2u; break;
+    case VfpuSize::S:
+      transpose = 0;
+      row = (reg7 >> 5) & 3u;
+      break;
+    case VfpuSize::P:
+      row = (reg7 >> 5) & 2u;
+      break;
+    case VfpuSize::T:
+      row = (reg7 >> 6) & 1u;
+      break;
+    case VfpuSize::Q:
+      row = (reg7 >> 5) & 2u;
+      break;
   }
 
   for (uint32_t j = 0; j < side; ++j) {
@@ -178,10 +184,14 @@ std::string vfpu_ctrl_name(uint8_t ctrl) {
 
 const char* vfpu_size_suffix(VfpuSize sz) {
   switch (sz) {
-    case VfpuSize::S: return ".s";
-    case VfpuSize::P: return ".p";
-    case VfpuSize::T: return ".t";
-    case VfpuSize::Q: return ".q";
+    case VfpuSize::S:
+      return ".s";
+    case VfpuSize::P:
+      return ".p";
+    case VfpuSize::T:
+      return ".t";
+    case VfpuSize::Q:
+      return ".q";
   }
   return ".s";
 }
@@ -301,10 +311,18 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
           out.branch_likely = (kind >= 2);
           out.prefix_behavior = VfpuPrefixBehavior::Preserves;
           switch (kind) {
-            case 0: out.op = VfpuOp::Bvf; return true;
-            case 1: out.op = VfpuOp::Bvt; return true;
-            case 2: out.op = VfpuOp::Bvfl; return true;
-            case 3: out.op = VfpuOp::Bvtl; return true;
+            case 0:
+              out.op = VfpuOp::Bvf;
+              return true;
+            case 1:
+              out.op = VfpuOp::Bvt;
+              return true;
+            case 2:
+              out.op = VfpuOp::Bvfl;
+              return true;
+            case 3:
+              out.op = VfpuOp::Bvtl;
+              return true;
           }
           return false;
         }
@@ -351,21 +369,38 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
     case 0x18: {  // VFPU0
       out.prefix_behavior = VfpuPrefixBehavior::Consumes;
       switch ((word >> 23) & 7u) {
-        case 0: out.op = VfpuOp::Vadd; return true;
-        case 1: out.op = VfpuOp::Vsub; return true;
-        case 2: out.op = VfpuOp::Vsbn; return true;
-        case 7: out.op = VfpuOp::Vdiv; return true;
-        default: return false;
+        case 0:
+          out.op = VfpuOp::Vadd;
+          return true;
+        case 1:
+          out.op = VfpuOp::Vsub;
+          return true;
+        case 2:
+          out.op = VfpuOp::Vsbn;
+          return true;
+        case 7:
+          out.op = VfpuOp::Vdiv;
+          return true;
+        default:
+          return false;
       }
     }
 
     case 0x19: {  // VFPU1
       out.prefix_behavior = VfpuPrefixBehavior::Consumes;
       switch ((word >> 23) & 7u) {
-        case 0: out.op = VfpuOp::Vmul; return true;
-        case 1: out.op = VfpuOp::Vdot; return true;
-        case 2: out.op = VfpuOp::Vscl; return true;
-        case 4: out.op = VfpuOp::Vhdp; return true;
+        case 0:
+          out.op = VfpuOp::Vmul;
+          return true;
+        case 1:
+          out.op = VfpuOp::Vdot;
+          return true;
+        case 2:
+          out.op = VfpuOp::Vscl;
+          return true;
+        case 4:
+          out.op = VfpuOp::Vhdp;
+          return true;
         case 5:
           if (out.size != VfpuSize::T) return false;
           out.op = VfpuOp::Vcrs;
@@ -374,20 +409,35 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
           if (out.size != VfpuSize::P) return false;
           out.op = VfpuOp::Vdet;
           return true;
-        default: return false;
+        default:
+          return false;
       }
     }
 
     case 0x1B: {  // VFPU3
       out.prefix_behavior = VfpuPrefixBehavior::Consumes;
       switch ((word >> 23) & 7u) {
-        case 0: out.op = VfpuOp::Vcmp; out.imm8 = static_cast<uint8_t>(word & 0xFu); return true;
-        case 2: out.op = VfpuOp::Vmin; return true;
-        case 3: out.op = VfpuOp::Vmax; return true;
-        case 5: out.op = VfpuOp::Vscmp; return true;
-        case 6: out.op = VfpuOp::Vsge; return true;
-        case 7: out.op = VfpuOp::Vslt; return true;
-        default: return false;
+        case 0:
+          out.op = VfpuOp::Vcmp;
+          out.imm8 = static_cast<uint8_t>(word & 0xFu);
+          return true;
+        case 2:
+          out.op = VfpuOp::Vmin;
+          return true;
+        case 3:
+          out.op = VfpuOp::Vmax;
+          return true;
+        case 5:
+          out.op = VfpuOp::Vscmp;
+          return true;
+        case 6:
+          out.op = VfpuOp::Vsge;
+          return true;
+        case 7:
+          out.op = VfpuOp::Vslt;
+          return true;
+        default:
+          return false;
       }
     }
 
@@ -396,34 +446,81 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
       switch (rs) {
         case 0x00: {  // VFPU4
           switch (rt) {
-            case 0x00: out.op = VfpuOp::Vmov; return true;
-            case 0x01: out.op = VfpuOp::Vabs; return true;
-            case 0x02: out.op = VfpuOp::Vneg; return true;
-            case 0x03: out.op = VfpuOp::Vidt; return true;
-            case 0x04: out.op = VfpuOp::Vsat0; return true;
-            case 0x05: out.op = VfpuOp::Vsat1; return true;
-            case 0x06: out.op = VfpuOp::Vzero; return true;
-            case 0x07: out.op = VfpuOp::Vone; return true;
-            case 0x10: out.op = VfpuOp::Vrcp; return true;
-            case 0x11: out.op = VfpuOp::Vrsq; return true;
-            case 0x12: out.op = VfpuOp::Vsin; return true;
-            case 0x13: out.op = VfpuOp::Vcos; return true;
-            case 0x14: out.op = VfpuOp::Vexp2; return true;
-            case 0x15: out.op = VfpuOp::Vlog2; return true;
-            case 0x16: out.op = VfpuOp::Vsqrt; return true;
-            case 0x17: out.op = VfpuOp::Vasin; return true;
-            case 0x18: out.op = VfpuOp::Vnrcp; return true;
-            case 0x1A: out.op = VfpuOp::Vnsin; return true;
-            case 0x1C: out.op = VfpuOp::Vrexp2; return true;
-            default: return false;
+            case 0x00:
+              out.op = VfpuOp::Vmov;
+              return true;
+            case 0x01:
+              out.op = VfpuOp::Vabs;
+              return true;
+            case 0x02:
+              out.op = VfpuOp::Vneg;
+              return true;
+            case 0x03:
+              out.op = VfpuOp::Vidt;
+              return true;
+            case 0x04:
+              out.op = VfpuOp::Vsat0;
+              return true;
+            case 0x05:
+              out.op = VfpuOp::Vsat1;
+              return true;
+            case 0x06:
+              out.op = VfpuOp::Vzero;
+              return true;
+            case 0x07:
+              out.op = VfpuOp::Vone;
+              return true;
+            case 0x10:
+              out.op = VfpuOp::Vrcp;
+              return true;
+            case 0x11:
+              out.op = VfpuOp::Vrsq;
+              return true;
+            case 0x12:
+              out.op = VfpuOp::Vsin;
+              return true;
+            case 0x13:
+              out.op = VfpuOp::Vcos;
+              return true;
+            case 0x14:
+              out.op = VfpuOp::Vexp2;
+              return true;
+            case 0x15:
+              out.op = VfpuOp::Vlog2;
+              return true;
+            case 0x16:
+              out.op = VfpuOp::Vsqrt;
+              return true;
+            case 0x17:
+              out.op = VfpuOp::Vasin;
+              return true;
+            case 0x18:
+              out.op = VfpuOp::Vnrcp;
+              return true;
+            case 0x1A:
+              out.op = VfpuOp::Vnsin;
+              return true;
+            case 0x1C:
+              out.op = VfpuOp::Vrexp2;
+              return true;
+            default:
+              return false;
           }
         }
         case 0x01: {  // VFPU7
           switch (rt) {
-            case 0x00: out.op = VfpuOp::Vrnds; return true;
-            case 0x01: out.op = VfpuOp::VrndI; return true;
-            case 0x02: out.op = VfpuOp::VrndF1; return true;
-            case 0x03: out.op = VfpuOp::VrndF2; return true;
+            case 0x00:
+              out.op = VfpuOp::Vrnds;
+              return true;
+            case 0x01:
+              out.op = VfpuOp::VrndI;
+              return true;
+            case 0x02:
+              out.op = VfpuOp::VrndF1;
+              return true;
+            case 0x03:
+              out.op = VfpuOp::VrndF2;
+              return true;
             case 0x12:
               if (out.size != VfpuSize::P && out.size != VfpuSize::Q) return false;
               out.op = VfpuOp::Vf2h;
@@ -432,8 +529,12 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
               if (out.size != VfpuSize::S && out.size != VfpuSize::P) return false;
               out.op = VfpuOp::Vh2f;
               return true;
-            case 0x16: out.op = VfpuOp::Vsbz; return true;
-            case 0x17: out.op = VfpuOp::Vlgb; return true;
+            case 0x16:
+              out.op = VfpuOp::Vsbz;
+              return true;
+            case 0x17:
+              out.op = VfpuOp::Vlgb;
+              return true;
             case 0x18:
               if (out.size != VfpuSize::S) return false;
               out.op = VfpuOp::Vuc2i;
@@ -466,7 +567,8 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
               if (out.size != VfpuSize::P && out.size != VfpuSize::Q) return false;
               out.op = VfpuOp::Vi2s;
               return true;
-            default: return false;
+            default:
+              return false;
           }
         }
         case 0x02: {  // VFPU9
@@ -487,13 +589,19 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
               if (out.size != VfpuSize::Q) return false;
               out.op = VfpuOp::Vbfy2;
               return true;
-            case 0x04: out.op = VfpuOp::Vocp; return true;
+            case 0x04:
+              out.op = VfpuOp::Vocp;
+              return true;
             case 0x05:
               if (out.size != VfpuSize::S && out.size != VfpuSize::P) return false;
               out.op = VfpuOp::Vsocp;
               return true;
-            case 0x06: out.op = VfpuOp::Vfad; return true;
-            case 0x07: out.op = VfpuOp::Vavg; return true;
+            case 0x06:
+              out.op = VfpuOp::Vfad;
+              return true;
+            case 0x07:
+              out.op = VfpuOp::Vavg;
+              return true;
             case 0x08:
               if (out.size != VfpuSize::Q) return false;
               out.op = VfpuOp::Vsrt3;
@@ -502,7 +610,9 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
               if (out.size != VfpuSize::Q) return false;
               out.op = VfpuOp::Vsrt4;
               return true;
-            case 0x0A: out.op = VfpuOp::Vsgn; return true;
+            case 0x0A:
+              out.op = VfpuOp::Vsgn;
+              return true;
             case 0x10:
               out.op = VfpuOp::Vmfvc;
               out.size = VfpuSize::S;
@@ -513,8 +623,7 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
               out.op = VfpuOp::Vmtvc;
               out.size = VfpuSize::S;
               out.ctrl = static_cast<uint8_t>(word & 0x7Fu);
-              out.prefix_behavior =
-                  (out.ctrl <= 2) ? VfpuPrefixBehavior::WritesCtrlReg : VfpuPrefixBehavior::Preserves;
+              out.prefix_behavior = (out.ctrl <= 2) ? VfpuPrefixBehavior::WritesCtrlReg : VfpuPrefixBehavior::Preserves;
               return true;
             case 0x19:
               if (out.size != VfpuSize::Q) return false;
@@ -528,15 +637,34 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
               if (out.size != VfpuSize::Q) return false;
               out.op = VfpuOp::Vt5650;
               return true;
-            default: return false;
+            default:
+              return false;
           }
         }
-        case 0x03: out.op = VfpuOp::Vcst; out.imm8 = rt; return true;
-        case 0x10: out.op = VfpuOp::Vf2in; out.imm8 = rt; return true;
-        case 0x11: out.op = VfpuOp::Vf2iz; out.imm8 = rt; return true;
-        case 0x12: out.op = VfpuOp::Vf2iu; out.imm8 = rt; return true;
-        case 0x13: out.op = VfpuOp::Vf2id; out.imm8 = rt; return true;
-        case 0x14: out.op = VfpuOp::Vi2f; out.imm8 = rt; return true;
+        case 0x03:
+          out.op = VfpuOp::Vcst;
+          out.imm8 = rt;
+          return true;
+        case 0x10:
+          out.op = VfpuOp::Vf2in;
+          out.imm8 = rt;
+          return true;
+        case 0x11:
+          out.op = VfpuOp::Vf2iz;
+          out.imm8 = rt;
+          return true;
+        case 0x12:
+          out.op = VfpuOp::Vf2iu;
+          out.imm8 = rt;
+          return true;
+        case 0x13:
+          out.op = VfpuOp::Vf2id;
+          out.imm8 = rt;
+          return true;
+        case 0x14:
+          out.op = VfpuOp::Vi2f;
+          out.imm8 = rt;
+          return true;
         case 0x15: {
           const uint8_t tf = static_cast<uint8_t>((word >> 19) & 3u);
           if (tf > 1) return false;
@@ -557,17 +685,20 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
     case 0x37: {  // VFPU5: vpfxs, vpfxt, vpfxd, viim.s, vfim.s
       const uint8_t sub = static_cast<uint8_t>((word >> 23) & 7u);
       switch (sub) {
-        case 0: case 1:
+        case 0:
+        case 1:
           out.op = VfpuOp::Vpfxs;
           out.uimm = word & 0xFFFFFu;
           out.prefix_behavior = VfpuPrefixBehavior::SetsSpfx;
           return true;
-        case 2: case 3:
+        case 2:
+        case 3:
           out.op = VfpuOp::Vpfxt;
           out.uimm = word & 0xFFFFFu;
           out.prefix_behavior = VfpuPrefixBehavior::SetsTpfx;
           return true;
-        case 4: case 5:
+        case 4:
+        case 5:
           out.op = VfpuOp::Vpfxd;
           out.uimm = word & 0xFFFu;
           out.prefix_behavior = VfpuPrefixBehavior::SetsDpfx;
@@ -629,11 +760,20 @@ bool decode_vfpu_detailed(uint32_t word, uint64_t addr, VfpuDecoded& out) {
       }
       if (rs == 28) {  // VFPUMatrix1
         switch (rt & 0x0Fu) {
-          case 0: out.op = VfpuOp::Vmmov; return true;
-          case 3: out.op = VfpuOp::Vmidt; return true;
-          case 6: out.op = VfpuOp::Vmzero; return true;
-          case 7: out.op = VfpuOp::Vmone; return true;
-          default: return false;
+          case 0:
+            out.op = VfpuOp::Vmmov;
+            return true;
+          case 3:
+            out.op = VfpuOp::Vmidt;
+            return true;
+          case 6:
+            out.op = VfpuOp::Vmzero;
+            return true;
+          case 7:
+            out.op = VfpuOp::Vmone;
+            return true;
+          default:
+            return false;
         }
       }
       if (rs == 29) {
@@ -786,7 +926,8 @@ void format_allegrex_vfpu(const MipsInsn& insn, uint64_t addr, const MipsFnCtx* 
     case VfpuOp::Bvt:
     case VfpuOp::Bvfl:
     case VfpuOp::Bvtl: {
-      const char* m = (v.op == VfpuOp::Bvf) ? "bvf" : (v.op == VfpuOp::Bvt ? "bvt" : (v.op == VfpuOp::Bvfl ? "bvfl" : "bvtl"));
+      const char* m =
+          (v.op == VfpuOp::Bvf) ? "bvf" : (v.op == VfpuOp::Bvt ? "bvt" : (v.op == VfpuOp::Bvfl ? "bvfl" : "bvtl"));
       emit_mnem(t, m);
       t.emplace_back(IntegerToken, std::to_string(v.imm8), v.imm8);
       emit_sep(t);
@@ -794,18 +935,29 @@ void format_allegrex_vfpu(const MipsInsn& insn, uint64_t addr, const MipsFnCtx* 
       break;
     }
 
-    case VfpuOp::LvS: case VfpuOp::SvS:
-    case VfpuOp::LvQ: case VfpuOp::SvQ:
-    case VfpuOp::LvlQ: case VfpuOp::LvrQ:
-    case VfpuOp::SvlQ: case VfpuOp::SvrQ: {
+    case VfpuOp::LvS:
+    case VfpuOp::SvS:
+    case VfpuOp::LvQ:
+    case VfpuOp::SvQ:
+    case VfpuOp::LvlQ:
+    case VfpuOp::LvrQ:
+    case VfpuOp::SvlQ:
+    case VfpuOp::SvrQ: {
       const char* m = "lv.s";
-      if (v.op == VfpuOp::SvS) m = "sv.s";
-      else if (v.op == VfpuOp::LvQ) m = "lv.q";
-      else if (v.op == VfpuOp::SvQ) m = "sv.q";
-      else if (v.op == VfpuOp::LvlQ) m = "lvl.q";
-      else if (v.op == VfpuOp::LvrQ) m = "lvr.q";
-      else if (v.op == VfpuOp::SvlQ) m = "svl.q";
-      else if (v.op == VfpuOp::SvrQ) m = "svr.q";
+      if (v.op == VfpuOp::SvS)
+        m = "sv.s";
+      else if (v.op == VfpuOp::LvQ)
+        m = "lv.q";
+      else if (v.op == VfpuOp::SvQ)
+        m = "sv.q";
+      else if (v.op == VfpuOp::LvlQ)
+        m = "lvl.q";
+      else if (v.op == VfpuOp::LvrQ)
+        m = "lvr.q";
+      else if (v.op == VfpuOp::SvlQ)
+        m = "svl.q";
+      else if (v.op == VfpuOp::SvrQ)
+        m = "svr.q";
       emit_mnem(t, m);
       emit_vreg(v.vt, v.size);
       emit_sep(t);
@@ -850,23 +1002,49 @@ void format_allegrex_vfpu(const MipsInsn& insn, uint64_t addr, const MipsFnCtx* 
       break;
     }
 
-    case VfpuOp::Vnop: t.emplace_back(InstructionToken, "vnop"); break;
-    case VfpuOp::Vsync: t.emplace_back(InstructionToken, "vsync"); break;
-    case VfpuOp::Vflush: t.emplace_back(InstructionToken, "vflush"); break;
+    case VfpuOp::Vnop:
+      t.emplace_back(InstructionToken, "vnop");
+      break;
+    case VfpuOp::Vsync:
+      t.emplace_back(InstructionToken, "vsync");
+      break;
+    case VfpuOp::Vflush:
+      t.emplace_back(InstructionToken, "vflush");
+      break;
 
     // VFPU0
-    case VfpuOp::Vadd: emit_v3("vadd", v.size, v.size, v.size); break;
-    case VfpuOp::Vsub: emit_v3("vsub", v.size, v.size, v.size); break;
-    case VfpuOp::Vsbn: emit_v3("vsbn", v.size, v.size, v.size); break;
-    case VfpuOp::Vdiv: emit_v3("vdiv", v.size, v.size, v.size); break;
+    case VfpuOp::Vadd:
+      emit_v3("vadd", v.size, v.size, v.size);
+      break;
+    case VfpuOp::Vsub:
+      emit_v3("vsub", v.size, v.size, v.size);
+      break;
+    case VfpuOp::Vsbn:
+      emit_v3("vsbn", v.size, v.size, v.size);
+      break;
+    case VfpuOp::Vdiv:
+      emit_v3("vdiv", v.size, v.size, v.size);
+      break;
 
     // VFPU1
-    case VfpuOp::Vmul: emit_v3("vmul", v.size, v.size, v.size); break;
-    case VfpuOp::Vdot: emit_v3("vdot", VfpuSize::S, v.size, v.size); break;
-    case VfpuOp::Vscl: emit_v3("vscl", v.size, v.size, VfpuSize::S); break;
-    case VfpuOp::Vhdp: emit_v3("vhdp", VfpuSize::S, v.size, v.size); break;
-    case VfpuOp::Vcrs: emit_v3("vcrs", v.size, v.size, v.size); break;
-    case VfpuOp::Vdet: emit_v3("vdet", VfpuSize::S, v.size, v.size); break;
+    case VfpuOp::Vmul:
+      emit_v3("vmul", v.size, v.size, v.size);
+      break;
+    case VfpuOp::Vdot:
+      emit_v3("vdot", VfpuSize::S, v.size, v.size);
+      break;
+    case VfpuOp::Vscl:
+      emit_v3("vscl", v.size, v.size, VfpuSize::S);
+      break;
+    case VfpuOp::Vhdp:
+      emit_v3("vhdp", VfpuSize::S, v.size, v.size);
+      break;
+    case VfpuOp::Vcrs:
+      emit_v3("vcrs", v.size, v.size, v.size);
+      break;
+    case VfpuOp::Vdet:
+      emit_v3("vdet", VfpuSize::S, v.size, v.size);
+      break;
 
     // VFPU3
     case VfpuOp::Vcmp:
@@ -877,69 +1055,175 @@ void format_allegrex_vfpu(const MipsInsn& insn, uint64_t addr, const MipsFnCtx* 
       emit_sep(t);
       emit_vreg(v.vt, v.size, false, true);
       break;
-    case VfpuOp::Vmin: emit_v3("vmin", v.size, v.size, v.size); break;
-    case VfpuOp::Vmax: emit_v3("vmax", v.size, v.size, v.size); break;
-    case VfpuOp::Vscmp: emit_v3("vscmp", v.size, v.size, v.size); break;
-    case VfpuOp::Vsge: emit_v3("vsge", v.size, v.size, v.size); break;
-    case VfpuOp::Vslt: emit_v3("vslt", v.size, v.size, v.size); break;
+    case VfpuOp::Vmin:
+      emit_v3("vmin", v.size, v.size, v.size);
+      break;
+    case VfpuOp::Vmax:
+      emit_v3("vmax", v.size, v.size, v.size);
+      break;
+    case VfpuOp::Vscmp:
+      emit_v3("vscmp", v.size, v.size, v.size);
+      break;
+    case VfpuOp::Vsge:
+      emit_v3("vsge", v.size, v.size, v.size);
+      break;
+    case VfpuOp::Vslt:
+      emit_v3("vslt", v.size, v.size, v.size);
+      break;
 
     // VFPU4
-    case VfpuOp::Vmov: emit_v2("vmov", v.size, v.size); break;
-    case VfpuOp::Vabs: emit_v2("vabs", v.size, v.size); break;
-    case VfpuOp::Vneg: emit_v2("vneg", v.size, v.size); break;
-    case VfpuOp::Vidt: emit_v1("vidt"); break;
-    case VfpuOp::Vsat0: emit_v2("vsat0", v.size, v.size); break;
-    case VfpuOp::Vsat1: emit_v2("vsat1", v.size, v.size); break;
-    case VfpuOp::Vzero: emit_v1("vzero"); break;
-    case VfpuOp::Vone: emit_v1("vone"); break;
-    case VfpuOp::Vrcp: emit_v2("vrcp", v.size, v.size); break;
-    case VfpuOp::Vrsq: emit_v2("vrsq", v.size, v.size); break;
-    case VfpuOp::Vsin: emit_v2("vsin", v.size, v.size); break;
-    case VfpuOp::Vcos: emit_v2("vcos", v.size, v.size); break;
-    case VfpuOp::Vexp2: emit_v2("vexp2", v.size, v.size); break;
-    case VfpuOp::Vlog2: emit_v2("vlog2", v.size, v.size); break;
-    case VfpuOp::Vsqrt: emit_v2("vsqrt", v.size, v.size); break;
-    case VfpuOp::Vasin: emit_v2("vasin", v.size, v.size); break;
-    case VfpuOp::Vnrcp: emit_v2("vnrcp", v.size, v.size); break;
-    case VfpuOp::Vnsin: emit_v2("vnsin", v.size, v.size); break;
-    case VfpuOp::Vrexp2: emit_v2("vrexp2", v.size, v.size); break;
+    case VfpuOp::Vmov:
+      emit_v2("vmov", v.size, v.size);
+      break;
+    case VfpuOp::Vabs:
+      emit_v2("vabs", v.size, v.size);
+      break;
+    case VfpuOp::Vneg:
+      emit_v2("vneg", v.size, v.size);
+      break;
+    case VfpuOp::Vidt:
+      emit_v1("vidt");
+      break;
+    case VfpuOp::Vsat0:
+      emit_v2("vsat0", v.size, v.size);
+      break;
+    case VfpuOp::Vsat1:
+      emit_v2("vsat1", v.size, v.size);
+      break;
+    case VfpuOp::Vzero:
+      emit_v1("vzero");
+      break;
+    case VfpuOp::Vone:
+      emit_v1("vone");
+      break;
+    case VfpuOp::Vrcp:
+      emit_v2("vrcp", v.size, v.size);
+      break;
+    case VfpuOp::Vrsq:
+      emit_v2("vrsq", v.size, v.size);
+      break;
+    case VfpuOp::Vsin:
+      emit_v2("vsin", v.size, v.size);
+      break;
+    case VfpuOp::Vcos:
+      emit_v2("vcos", v.size, v.size);
+      break;
+    case VfpuOp::Vexp2:
+      emit_v2("vexp2", v.size, v.size);
+      break;
+    case VfpuOp::Vlog2:
+      emit_v2("vlog2", v.size, v.size);
+      break;
+    case VfpuOp::Vsqrt:
+      emit_v2("vsqrt", v.size, v.size);
+      break;
+    case VfpuOp::Vasin:
+      emit_v2("vasin", v.size, v.size);
+      break;
+    case VfpuOp::Vnrcp:
+      emit_v2("vnrcp", v.size, v.size);
+      break;
+    case VfpuOp::Vnsin:
+      emit_v2("vnsin", v.size, v.size);
+      break;
+    case VfpuOp::Vrexp2:
+      emit_v2("vrexp2", v.size, v.size);
+      break;
 
     // VFPU7
     case VfpuOp::Vrnds:
       emit_mnem(t, "vrnds.s");
       emit_vreg(v.vs, VfpuSize::S);
       break;
-    case VfpuOp::VrndI: emit_v1("vrndi"); break;
-    case VfpuOp::VrndF1: emit_v1("vrndf1"); break;
-    case VfpuOp::VrndF2: emit_v1("vrndf2"); break;
-    case VfpuOp::Vf2h: emit_v2("vf2h", half_size(v.size), v.size); break;
-    case VfpuOp::Vh2f: emit_v2("vh2f", double_size(v.size), v.size); break;
-    case VfpuOp::Vsbz: emit_v2("vsbz", v.size, v.size); break;
-    case VfpuOp::Vlgb: emit_v2("vlgb", v.size, v.size); break;
-    case VfpuOp::Vuc2i: emit_v2("vuc2i", VfpuSize::Q, VfpuSize::S); break;
-    case VfpuOp::Vc2i: emit_v2("vc2i", VfpuSize::Q, VfpuSize::S); break;
-    case VfpuOp::Vus2i: emit_v2("vus2i", double_size(v.size), v.size); break;
-    case VfpuOp::Vs2i: emit_v2("vs2i", double_size(v.size), v.size); break;
-    case VfpuOp::Vi2uc: emit_v2("vi2uc", VfpuSize::S, VfpuSize::Q); break;
-    case VfpuOp::Vi2c: emit_v2("vi2c", VfpuSize::S, VfpuSize::Q); break;
-    case VfpuOp::Vi2us: emit_v2("vi2us", half_size(v.size), v.size); break;
-    case VfpuOp::Vi2s: emit_v2("vi2s", half_size(v.size), v.size); break;
+    case VfpuOp::VrndI:
+      emit_v1("vrndi");
+      break;
+    case VfpuOp::VrndF1:
+      emit_v1("vrndf1");
+      break;
+    case VfpuOp::VrndF2:
+      emit_v1("vrndf2");
+      break;
+    case VfpuOp::Vf2h:
+      emit_v2("vf2h", half_size(v.size), v.size);
+      break;
+    case VfpuOp::Vh2f:
+      emit_v2("vh2f", double_size(v.size), v.size);
+      break;
+    case VfpuOp::Vsbz:
+      emit_v2("vsbz", v.size, v.size);
+      break;
+    case VfpuOp::Vlgb:
+      emit_v2("vlgb", v.size, v.size);
+      break;
+    case VfpuOp::Vuc2i:
+      emit_v2("vuc2i", VfpuSize::Q, VfpuSize::S);
+      break;
+    case VfpuOp::Vc2i:
+      emit_v2("vc2i", VfpuSize::Q, VfpuSize::S);
+      break;
+    case VfpuOp::Vus2i:
+      emit_v2("vus2i", double_size(v.size), v.size);
+      break;
+    case VfpuOp::Vs2i:
+      emit_v2("vs2i", double_size(v.size), v.size);
+      break;
+    case VfpuOp::Vi2uc:
+      emit_v2("vi2uc", VfpuSize::S, VfpuSize::Q);
+      break;
+    case VfpuOp::Vi2c:
+      emit_v2("vi2c", VfpuSize::S, VfpuSize::Q);
+      break;
+    case VfpuOp::Vi2us:
+      emit_v2("vi2us", half_size(v.size), v.size);
+      break;
+    case VfpuOp::Vi2s:
+      emit_v2("vi2s", half_size(v.size), v.size);
+      break;
 
     // VFPU9
-    case VfpuOp::Vsrt1: emit_v2("vsrt1", v.size, v.size); break;
-    case VfpuOp::Vsrt2: emit_v2("vsrt2", v.size, v.size); break;
-    case VfpuOp::Vsrt3: emit_v2("vsrt3", v.size, v.size); break;
-    case VfpuOp::Vsrt4: emit_v2("vsrt4", v.size, v.size); break;
-    case VfpuOp::Vbfy1: emit_v2("vbfy1", v.size, v.size); break;
-    case VfpuOp::Vbfy2: emit_v2("vbfy2", v.size, v.size); break;
-    case VfpuOp::Vocp: emit_v2("vocp", v.size, v.size); break;
-    case VfpuOp::Vsocp: emit_v2("vsocp", double_size(v.size), v.size); break;
-    case VfpuOp::Vfad: emit_v2("vfad", VfpuSize::S, v.size); break;
-    case VfpuOp::Vavg: emit_v2("vavg", VfpuSize::S, v.size); break;
-    case VfpuOp::Vsgn: emit_v2("vsgn", v.size, v.size); break;
-    case VfpuOp::Vt4444: emit_v2("vt4444", half_size(v.size), v.size); break;
-    case VfpuOp::Vt5551: emit_v2("vt5551", half_size(v.size), v.size); break;
-    case VfpuOp::Vt5650: emit_v2("vt5650", half_size(v.size), v.size); break;
+    case VfpuOp::Vsrt1:
+      emit_v2("vsrt1", v.size, v.size);
+      break;
+    case VfpuOp::Vsrt2:
+      emit_v2("vsrt2", v.size, v.size);
+      break;
+    case VfpuOp::Vsrt3:
+      emit_v2("vsrt3", v.size, v.size);
+      break;
+    case VfpuOp::Vsrt4:
+      emit_v2("vsrt4", v.size, v.size);
+      break;
+    case VfpuOp::Vbfy1:
+      emit_v2("vbfy1", v.size, v.size);
+      break;
+    case VfpuOp::Vbfy2:
+      emit_v2("vbfy2", v.size, v.size);
+      break;
+    case VfpuOp::Vocp:
+      emit_v2("vocp", v.size, v.size);
+      break;
+    case VfpuOp::Vsocp:
+      emit_v2("vsocp", double_size(v.size), v.size);
+      break;
+    case VfpuOp::Vfad:
+      emit_v2("vfad", VfpuSize::S, v.size);
+      break;
+    case VfpuOp::Vavg:
+      emit_v2("vavg", VfpuSize::S, v.size);
+      break;
+    case VfpuOp::Vsgn:
+      emit_v2("vsgn", v.size, v.size);
+      break;
+    case VfpuOp::Vt4444:
+      emit_v2("vt4444", half_size(v.size), v.size);
+      break;
+    case VfpuOp::Vt5551:
+      emit_v2("vt5551", half_size(v.size), v.size);
+      break;
+    case VfpuOp::Vt5650:
+      emit_v2("vt5650", half_size(v.size), v.size);
+      break;
 
     // VFPU4Jump direct
     case VfpuOp::Vcst:
@@ -949,12 +1233,20 @@ void format_allegrex_vfpu(const MipsInsn& insn, uint64_t addr, const MipsFnCtx* 
       t.emplace_back(KeywordToken, vcst_name(v.imm8));
       emit_d_note();
       break;
-    case VfpuOp::Vf2in: case VfpuOp::Vf2iz: case VfpuOp::Vf2iu: case VfpuOp::Vf2id: case VfpuOp::Vi2f: {
+    case VfpuOp::Vf2in:
+    case VfpuOp::Vf2iz:
+    case VfpuOp::Vf2iu:
+    case VfpuOp::Vf2id:
+    case VfpuOp::Vi2f: {
       const char* m = "vf2in";
-      if (v.op == VfpuOp::Vf2iz) m = "vf2iz";
-      else if (v.op == VfpuOp::Vf2iu) m = "vf2iu";
-      else if (v.op == VfpuOp::Vf2id) m = "vf2id";
-      else if (v.op == VfpuOp::Vi2f) m = "vi2f";
+      if (v.op == VfpuOp::Vf2iz)
+        m = "vf2iz";
+      else if (v.op == VfpuOp::Vf2iu)
+        m = "vf2iu";
+      else if (v.op == VfpuOp::Vf2id)
+        m = "vf2id";
+      else if (v.op == VfpuOp::Vi2f)
+        m = "vi2f";
       emit_mnem(t, std::string(m) + vfpu_size_suffix(v.size));
       emit_vreg(v.vd, v.size);
       emit_sep(t);
@@ -1018,8 +1310,12 @@ void format_allegrex_vfpu(const MipsInsn& insn, uint64_t addr, const MipsFnCtx* 
       emit_vreg(v.vt, VfpuSize::S);
       emit_d_note();
       break;
-    case VfpuOp::Vcrsp: emit_v3("vcrsp", VfpuSize::T, VfpuSize::T, VfpuSize::T); break;
-    case VfpuOp::Vqmul: emit_v3("vqmul", VfpuSize::Q, VfpuSize::Q, VfpuSize::Q); break;
+    case VfpuOp::Vcrsp:
+      emit_v3("vcrsp", VfpuSize::T, VfpuSize::T, VfpuSize::T);
+      break;
+    case VfpuOp::Vqmul:
+      emit_v3("vqmul", VfpuSize::Q, VfpuSize::Q, VfpuSize::Q);
+      break;
     case VfpuOp::Vmmov:
       emit_mnem(t, std::string("vmmov") + vfpu_size_suffix(v.size));
       emit_mreg(v.vd, v.size);

@@ -3,8 +3,7 @@
 #include <string>
 #include <vector>
 
-#include "analysis/ps2_ee_analysis.hpp"
-#include "analysis/vu_analysis.hpp"
+#include "analysis/workflows.hpp"
 #include "binaryninjaapi.h"
 #include "mips/mips_types.hpp"
 #include "test_harness.hpp"
@@ -36,8 +35,8 @@ std::string render_data_text(BinaryView* bv, uint64_t addr, Type* struct_ty, con
 }  // namespace
 
 TEST_CASE("PSP HLIL ConstantRenderers: SceResult (exact + facility fallback) and PspGeCmd") {
-  // Function returning SceResult (testing SCE_KERNEL_ERROR_WAIT_TIMEOUT = 0x800201A8 and SCE_ERROR(AUDIO, 0x0001) = 0x80260001)
-  // if ($a0 != 0) return 0x800201A8; else return 0x80260001;
+  // Function returning SceResult (testing SCE_KERNEL_ERROR_WAIT_TIMEOUT = 0x800201A8 and SCE_ERROR(AUDIO, 0x0001) =
+  // 0x80260001) if ($a0 != 0) return 0x800201A8; else return 0x80260001;
   //   0x00: bne  $a0, $zero, +0x0C (target 0x10)
   //   0x04: lui  $v0, 0x8026
   //   0x08: jr   $ra
@@ -71,9 +70,10 @@ TEST_CASE("PSP HLIL ConstantRenderers: SceResult (exact + facility fallback) and
 
   const std::string hlil = dump_hlil(fn);
   CHECK_MSG(hlil.find("SCE_KERNEL_ERROR_WAIT_TIMEOUT") != std::string::npos,
-            "expected SCE_KERNEL_ERROR_WAIT_TIMEOUT in HLIL:\n" << hlil);
-  CHECK_MSG(hlil.find("SCE_ERROR(AUDIO, 0x0001)") != std::string::npos,
-            "expected SCE_ERROR(AUDIO, 0x0001) in HLIL:\n" << hlil);
+            "expected SCE_KERNEL_ERROR_WAIT_TIMEOUT in HLIL:\n"
+                << hlil);
+  CHECK_MSG(hlil.find("SCE_ERROR(AUDIO, 0x0001)") != std::string::npos, "expected SCE_ERROR(AUDIO, 0x0001) in HLIL:\n"
+                                                                            << hlil);
 
   // PspGeCmd: return GE_CMD(PRIM, 0x30004) vs GE_CMD(FINISH)
   const std::vector<uint32_t> ge_words = {
@@ -94,8 +94,22 @@ TEST_CASE("PSP HLIL ConstantRenderers: SceResult (exact + facility fallback) and
 
   const std::string ge_hlil = dump_hlil(fn_ge);
   CHECK_MSG(ge_hlil.find("GE_CMD(FINISH)") != std::string::npos, "expected GE_CMD(FINISH) in HLIL:\n" << ge_hlil);
-  CHECK_MSG(ge_hlil.find("GE_CMD(PRIM, 0x30004)") != std::string::npos,
-            "expected GE_CMD(PRIM, 0x30004) in HLIL:\n" << ge_hlil);
+  CHECK_MSG(ge_hlil.find("GE_CMD(PRIM, 0x30004)") != std::string::npos, "expected GE_CMD(PRIM, 0x30004) in HLIL:\n"
+                                                                            << ge_hlil);
+
+  // Bit-30 set (0xC0020001) is NOT a valid SCE error code (only 0x8xxxxxxx is).
+  const std::vector<uint32_t> bad_err_words = {
+      (0x0Fu << 26) | (REG_V0 << 16) | 0xC002u,
+      (REG_RA << 21) | 0x08u,
+      (0x0Du << 26) | (REG_V0 << 21) | (REG_V0 << 16) | 0x0001u,
+  };
+  auto bv_bad = make_code_view(plat, 0x08806000, bad_err_words);
+  auto fn_bad = bv_bad->GetAnalysisFunction(plat, 0x08806000);
+  REQUIRE(fn_bad != nullptr);
+  fn_bad->SetUserType(Type::FunctionType(sce_res, cc, {}));
+  bv_bad->UpdateAnalysisAndWait();
+  const std::string bad_hlil = dump_hlil(fn_bad);
+  CHECK_MSG(bad_hlil.find("SCE_ERROR") == std::string::npos, "0xC0020001 must not render as SCE_ERROR:\n" << bad_hlil);
 }
 
 TEST_CASE("PS2 HLIL ConstantRenderer: Ps2VifCode decodes UNPACK and MSCAL+IRQ") {
@@ -125,8 +139,8 @@ TEST_CASE("PS2 HLIL ConstantRenderer: Ps2VifCode decodes UNPACK and MSCAL+IRQ") 
   bv->UpdateAnalysisAndWait();
 
   const std::string hlil = dump_hlil(fn);
-  CHECK_MSG(hlil.find("VIF_UNPACK(V4_32, 4, 0x10, FLG)") != std::string::npos,
-            "expected VIF_UNPACK in HLIL:\n" << hlil);
+  CHECK_MSG(hlil.find("VIF_UNPACK(V4_32, 4, 0x10, FLG)") != std::string::npos, "expected VIF_UNPACK in HLIL:\n"
+                                                                                   << hlil);
   CHECK_MSG(hlil.find("VIF_CMD(MSCAL, 0x20, IRQ)") != std::string::npos, "expected VIF_CMD(MSCAL) in HLIL:\n" << hlil);
 
   // Verify MPG with num=0, imm=0 (0x4A000000) renders num=256, 0x0 (not bare VIF_CMD(MPG)).
@@ -142,7 +156,31 @@ TEST_CASE("PS2 HLIL ConstantRenderer: Ps2VifCode decodes UNPACK and MSCAL+IRQ") 
   bv_mpg->UpdateAnalysisAndWait();
   const std::string mpg_hlil = dump_hlil(fn_mpg);
   CHECK_MSG(mpg_hlil.find("VIF_CMD(MPG, num=256, 0x0)") != std::string::npos,
-            "expected VIF_CMD(MPG, num=256, 0x0) in HLIL:\n" << mpg_hlil);
+            "expected VIF_CMD(MPG, num=256, 0x0) in HLIL:\n"
+                << mpg_hlil);
+
+  // Non-zero upper 32 bits in a 64-bit constant compared against a Ps2VifCode must not render as VIF_CMD(NOP).
+  const std::vector<uint32_t> wide_words = {
+      (0x0Fu << 26) | (REG_T0 << 16) | 0x1234u,                   // lui $t0, 0x1234
+      (0x0Du << 26) | (REG_T0 << 21) | (REG_T0 << 16) | 0x5678u,  // ori $t0, $t0, 0x5678
+      (REG_T0 << 16) | (REG_T0 << 11) | 0x3Cu,                    // dsll32 $t0, $t0, 0
+      (0x04u << 26) | (REG_A0 << 21) | (REG_T0 << 16) | 2u,       // beq $a0, $t0, +2
+      0u,
+      (REG_RA << 21) | 0x08u,
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 1u,
+      (REG_RA << 21) | 0x08u,
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 2u,
+  };
+  auto bv_wide = make_code_view(plat, 0x00100200, wide_words);
+  auto fn_wide = bv_wide->GetAnalysisFunction(plat, 0x00100200);
+  REQUIRE(fn_wide != nullptr);
+  std::vector<FunctionParameter> vif_params = {{"code", vif_ty}};
+  fn_wide->SetUserType(Type::FunctionType(Type::IntegerType(4, true), cc, vif_params));
+  bv_wide->UpdateAnalysisAndWait();
+  const std::string wide_hlil = dump_hlil(fn_wide);
+  CHECK_MSG(wide_hlil.find("VIF_CMD") == std::string::npos,
+            "64-bit value with non-zero upper 32 bits must not render as VIF_CMD:\n"
+                << wide_hlil);
 }
 
 TEST_CASE("DataRenderers decode Ps2DmaTag, Ps2GifTag, SceModuleInfo, and IopModHeader") {
@@ -165,7 +203,8 @@ TEST_CASE("DataRenderers decode Ps2DmaTag, Ps2GifTag, SceModuleInfo, and IopModH
   wr32(0x1C, 0x00000000u);
 
   // [0x20..0x53] SceModuleInfo: user, v1.2, "my_game", gp=0x08810000
-  data[0x22] = 2; data[0x23] = 1;
+  data[0x22] = 2;
+  data[0x23] = 1;
   std::memcpy(data.data() + 0x24, "my_game", 8);
   wr32(0x40, 0x08810000u);
 
@@ -173,7 +212,8 @@ TEST_CASE("DataRenderers decode Ps2DmaTag, Ps2GifTag, SceModuleInfo, and IopModH
   wr32(0x64, 0x100u);
   wr32(0x68, 0x8000u);
   wr32(0x6C, 0x400u);
-  data[0x78] = 3; data[0x79] = 1;
+  data[0x78] = 3;
+  data[0x79] = 1;
   std::memcpy(data.data() + 0x7A, "mydrv", 6);
 
   Ref<BinaryView> raw = new BinaryData(new FileMetadata(), data.data(), data.size());
@@ -210,15 +250,30 @@ TEST_CASE("PS2 EE analysis workflow recognizes positive, negative ISR, noreturn,
   //   +0x40: CreateSema USE_KM : j 0x00100030; addiu $v1, $zero, 0x40
   const std::vector<uint32_t> words = {
       // +0x00: SignalSema (0x42)
-      0x24030042u, 0x0000000Cu, 0x03E00008u, 0x00000000u,
+      0x24030042u,
+      0x0000000Cu,
+      0x03E00008u,
+      0x00000000u,
       // +0x10: iSignalSema (-0x43 = 0xFFBD)
-      0x2403FFBDu, 0x0000000Cu, 0x03E00008u, 0x00000000u,
+      0x2403FFBDu,
+      0x0000000Cu,
+      0x03E00008u,
+      0x00000000u,
       // +0x20: ExitThread (0x23, noreturn!)
-      0x24030023u, 0x0000000Cu, 0x03E00008u, 0x00000000u,
+      0x24030023u,
+      0x0000000Cu,
+      0x03E00008u,
+      0x00000000u,
       // +0x30: __syscall thunk
-      0x0000000Cu, 0x03E00008u, 0x00000000u, 0x00000000u,
+      0x0000000Cu,
+      0x03E00008u,
+      0x00000000u,
+      0x00000000u,
       // +0x40: USE_KMODE CreateSema (0x40)
-      (0x02u << 26) | (0x00100030u >> 2), 0x24030040u, 0x00000000u, 0x00000000u,
+      (0x02u << 26) | (0x00100030u >> 2),
+      0x24030040u,
+      0x00000000u,
+      0x00000000u,
   };
 
   auto plat = Platform::GetByName("ps2-ee");
@@ -253,8 +308,8 @@ TEST_CASE("PS2 VU entry discovery workflow finds secondary microprogram after [E
       0x8000033Cu, 0x400002FFu,  // 0x0000: [E] nop | nop
       0x8000033Cu, 0x000002FFu,  // 0x0008: nop | nop (delay)
       // 0x0010: [E] add.x vf01, vf02, vf03 | nop
-      0x8000033Cu, 0x40000028u | (0x8u << 21) | (3u << 16) | (2u << 11) | (1u << 6),
-      0x8000033Cu, 0x000002FFu,  // 0x0018: nop | nop (delay)
+      0x8000033Cu, 0x40000028u | (0x8u << 21) | (3u << 16) | (2u << 11) | (1u << 6), 0x8000033Cu,
+      0x000002FFu,  // 0x0018: nop | nop (delay)
   };
   auto plat = Platform::GetByName("ps2-vu1");
   auto bv = make_code_view(plat, 0x0000, words);
@@ -265,7 +320,7 @@ TEST_CASE("PS2 VU entry discovery workflow finds secondary microprogram after [E
   CHECK(bv->GetAnalysisFunction(plat, 0x0010) != nullptr);
 }
 
-TEST_CASE("renderer & workflow hardening: SceResult SSA propagation, no < SCE_ERROR_OK, EE syscall 0 & VU LOI entry") {
+TEST_CASE("renderers and workflows: SceResult SSA propagation, ordered zero guard, EE syscall 0 & VU LOI entry") {
   // 1) Caller of SceResult-returning stub compares local var `< 0` AND `== 0x80260001` (AUDIO):
   //    - `< 0` MUST NOT render as `SCE_ERROR_OK`!
   //    - `== 0x80260001` MUST render `SCE_ERROR(AUDIO, 0x0001)` via 1-hop SSA def -> callee return type!
@@ -286,28 +341,29 @@ TEST_CASE("renderer & workflow hardening: SceResult SSA propagation, no < SCE_ER
   //      0x38: jr    $ra
   //      0x3C: addiu $sp, $sp, 16
   const std::vector<uint32_t> psp_words = {
-      (REG_RA << 21) | 0x08u,                                         // 0x00: jr $ra
-      (0x2001u << 6) | 0x0Cu,                                         // 0x04: syscall 0x2001
-      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 0xFFF0u,      // 0x08: addiu $sp, $sp, -16
-      (0x2Bu << 26) | (REG_SP << 21) | (REG_RA << 16) | 0u,           // 0x0C: sw $ra, 0($sp)
-      (0x03u << 26) | (0x08804000u >> 2),                             // 0x10: jal 0x08804000
-      0u,                                                             // 0x14: nop
-      (0x01u << 26) | (REG_V0 << 21) | (0x01u << 16) | 5u,            // 0x18: bgez $v0, +5 -> 0x30
-      0u,                                                             // 0x1C: nop
-      (0x0Fu << 26) | (REG_A0 << 16) | 0x8026u,                       // 0x20: lui $a0, 0x8026
-      (0x0Du << 26) | (REG_A0 << 21) | (REG_A0 << 16) | 0x0001u,      // 0x24: ori $a0, $a0, 1
-      (0x04u << 26) | (REG_V0 << 21) | (REG_A0 << 16) | 2u,           // 0x28: beq $v0, $a0, +2 -> 0x34
-      0u,                                                             // 0x2C: nop
-      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 1u,         // 0x30: addiu $v0, $zero, 1
-      (0x23u << 26) | (REG_SP << 21) | (REG_RA << 16) | 0u,           // 0x34: lw $ra, 0($sp)
-      (REG_RA << 21) | 0x08u,                                         // 0x38: jr $ra
-      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 16u,          // 0x3C: addiu $sp, $sp, 16
+      (REG_RA << 21) | 0x08u,                                     // 0x00: jr $ra
+      (0x2001u << 6) | 0x0Cu,                                     // 0x04: syscall 0x2001
+      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 0xFFF0u,  // 0x08: addiu $sp, $sp, -16
+      (0x2Bu << 26) | (REG_SP << 21) | (REG_RA << 16) | 0u,       // 0x0C: sw $ra, 0($sp)
+      (0x03u << 26) | (0x08804000u >> 2),                         // 0x10: jal 0x08804000
+      0u,                                                         // 0x14: nop
+      (0x01u << 26) | (REG_V0 << 21) | (0x01u << 16) | 5u,        // 0x18: bgez $v0, +5 -> 0x30
+      0u,                                                         // 0x1C: nop
+      (0x0Fu << 26) | (REG_A0 << 16) | 0x8026u,                   // 0x20: lui $a0, 0x8026
+      (0x0Du << 26) | (REG_A0 << 21) | (REG_A0 << 16) | 0x0001u,  // 0x24: ori $a0, $a0, 1
+      (0x04u << 26) | (REG_V0 << 21) | (REG_A0 << 16) | 2u,       // 0x28: beq $v0, $a0, +2 -> 0x34
+      0u,                                                         // 0x2C: nop
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 1u,     // 0x30: addiu $v0, $zero, 1
+      (0x23u << 26) | (REG_SP << 21) | (REG_RA << 16) | 0u,       // 0x34: lw $ra, 0($sp)
+      (REG_RA << 21) | 0x08u,                                     // 0x38: jr $ra
+      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 16u,      // 0x3C: addiu $sp, $sp, 16
   };
   auto psp_plat = Platform::GetByName("psp-allegrex");
   auto bv = make_code_view(psp_plat, 0x08804000, psp_words);
   auto psp_libs = psp_plat->GetTypeLibrariesByName("psp-sdk");
   REQUIRE(!psp_libs.empty());
-  Ref<Type> sce_res = Type::NamedType(QualifiedName("SceResult"), psp_libs[0]->GetNamedType(QualifiedName("SceResult")));
+  Ref<Type> sce_res =
+      Type::NamedType(QualifiedName("SceResult"), psp_libs[0]->GetNamedType(QualifiedName("SceResult")));
   auto stub = bv->GetAnalysisFunction(psp_plat, 0x08804000);
   REQUIRE(stub != nullptr);
   TypeBuilder tb = TypeBuilder::FunctionType(sce_res, psp_plat->GetDefaultCallingConvention(), {});
@@ -319,33 +375,35 @@ TEST_CASE("renderer & workflow hardening: SceResult SSA propagation, no < SCE_ER
 
   const std::string hlil = dump_hlil(caller);
   CHECK_MSG(hlil.find("SCE_ERROR(AUDIO, 0x0001)") != std::string::npos,
-            "expected SSA-propagated SCE_ERROR(AUDIO, 0x0001) in caller HLIL:\n" << hlil);
+            "expected SSA-propagated SCE_ERROR(AUDIO, 0x0001) in caller HLIL:\n"
+                << hlil);
   CHECK_MSG(hlil.find("SCE_ERROR_OK") == std::string::npos,
-            "ordered `< 0` / `>= 0` comparison must NOT render SCE_ERROR_OK:\n" << hlil);
+            "ordered `< 0` / `>= 0` comparison must NOT render SCE_ERROR_OK:\n"
+                << hlil);
 
   // 1b) Multi-statement caller where SSA def_idx > instructionCount (tests GetExpr() vs old GetInstruction() bug!):
   //     Adds a dummy loop/stores before calling sceAudioWait so HLIL exprIndex >> instructionCount!
   const std::vector<uint32_t> psp_multi = {
-      (REG_RA << 21) | 0x08u,                                         // 0x00: stub jr $ra
-      (0x2001u << 6) | 0x0Cu,                                         // 0x04: syscall 0x2001
-      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 0xFFE0u,      // 0x08: addiu $sp, $sp, -32
-      (0x2Bu << 26) | (REG_SP << 21) | (REG_RA << 16) | 28u,          // 0x0C: sw $ra, 28($sp)
-      (0x2Bu << 26) | (REG_SP << 21) | (REG_S0 << 16) | 24u,          // 0x10: sw $s0, 24($sp)
-      (0x2Bu << 26) | (REG_A0 << 21) | (REG_A1 << 16) | 0u,           // 0x14: sw $a1, 0($a0) (adds extra HLIL exprs!)
-      (0x2Bu << 26) | (REG_A0 << 21) | (REG_A2 << 16) | 4u,           // 0x18: sw $a2, 4($a0)
-      (0x03u << 26) | (0x08804000u >> 2),                             // 0x1C: jal stub
-      0u,                                                             // 0x20: nop
+      (REG_RA << 21) | 0x08u,                                     // 0x00: stub jr $ra
+      (0x2001u << 6) | 0x0Cu,                                     // 0x04: syscall 0x2001
+      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 0xFFE0u,  // 0x08: addiu $sp, $sp, -32
+      (0x2Bu << 26) | (REG_SP << 21) | (REG_RA << 16) | 28u,      // 0x0C: sw $ra, 28($sp)
+      (0x2Bu << 26) | (REG_SP << 21) | (REG_S0 << 16) | 24u,      // 0x10: sw $s0, 24($sp)
+      (0x2Bu << 26) | (REG_A0 << 21) | (REG_A1 << 16) | 0u,       // 0x14: sw $a1, 0($a0) (adds extra HLIL exprs!)
+      (0x2Bu << 26) | (REG_A0 << 21) | (REG_A2 << 16) | 4u,       // 0x18: sw $a2, 4($a0)
+      (0x03u << 26) | (0x08804000u >> 2),                         // 0x1C: jal stub
+      0u,                                                         // 0x20: nop
       (0x00u << 26) | (REG_V0 << 21) | (REG_ZERO << 16) | (REG_S0 << 11) | 0x21u,  // 0x24: addu $s0, $v0, $zero
-      (0x2Bu << 26) | (REG_A0 << 21) | (REG_A1 << 16) | 8u,           // 0x28: sw $a1, 8($a0)
-      (0x0Fu << 26) | (REG_T0 << 16) | 0x8026u,                       // 0x2C: lui $t0, 0x8026
-      (0x0Du << 26) | (REG_T0 << 21) | (REG_T0 << 16) | 0x0002u,      // 0x30: ori $t0, $t0, 2
-      (0x04u << 26) | (REG_S0 << 21) | (REG_T0 << 16) | 2u,           // 0x34: beq $s0, $t0, +2 -> 0x40
-      0u,                                                             // 0x38: nop
-      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 1u,         // 0x3C: addiu $v0, $zero, 1
-      (0x23u << 26) | (REG_SP << 21) | (REG_S0 << 16) | 24u,          // 0x40: lw $s0, 24($sp)
-      (0x23u << 26) | (REG_SP << 21) | (REG_RA << 16) | 28u,          // 0x44: lw $ra, 28($sp)
-      (REG_RA << 21) | 0x08u,                                         // 0x48: jr $ra
-      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 32u,          // 0x4C: addiu $sp, $sp, 32
+      (0x2Bu << 26) | (REG_A0 << 21) | (REG_A1 << 16) | 8u,                        // 0x28: sw $a1, 8($a0)
+      (0x0Fu << 26) | (REG_T0 << 16) | 0x8026u,                                    // 0x2C: lui $t0, 0x8026
+      (0x0Du << 26) | (REG_T0 << 21) | (REG_T0 << 16) | 0x0002u,                   // 0x30: ori $t0, $t0, 2
+      (0x04u << 26) | (REG_S0 << 21) | (REG_T0 << 16) | 2u,                        // 0x34: beq $s0, $t0, +2 -> 0x40
+      0u,                                                                          // 0x38: nop
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 1u,                      // 0x3C: addiu $v0, $zero, 1
+      (0x23u << 26) | (REG_SP << 21) | (REG_S0 << 16) | 24u,                       // 0x40: lw $s0, 24($sp)
+      (0x23u << 26) | (REG_SP << 21) | (REG_RA << 16) | 28u,                       // 0x44: lw $ra, 28($sp)
+      (REG_RA << 21) | 0x08u,                                                      // 0x48: jr $ra
+      (0x09u << 26) | (REG_SP << 21) | (REG_SP << 16) | 32u,                       // 0x4C: addiu $sp, $sp, 32
   };
   auto bv_m = make_code_view(psp_plat, 0x08804000, psp_multi);
   auto stub_m = bv_m->GetAnalysisFunction(psp_plat, 0x08804000);
@@ -356,7 +414,8 @@ TEST_CASE("renderer & workflow hardening: SceResult SSA propagation, no < SCE_ER
   bv_m->UpdateAnalysisAndWait();
   const std::string hlil_m = dump_hlil(caller_m);
   CHECK_MSG(hlil_m.find("SCE_ERROR(AUDIO, 0x0002)") != std::string::npos,
-            "multi-statement SSA exprIndex definition must propagate SceResult:\n" << hlil_m);
+            "multi-statement SSA exprIndex definition must propagate SceResult:\n"
+                << hlil_m);
 
   // 2) Truncated 28-byte IopModHeader must render cleanly without reading uninitialized stack bytes (ASan check).
   std::vector<uint8_t> short_mod(28, 0);
@@ -371,9 +430,18 @@ TEST_CASE("renderer & workflow hardening: SceResult SSA propagation, no < SCE_ER
 
   // 3) EE syscall 0x00 (RFU000_FullReset, noreturn, non-pure) + delay-slot `jr $ra; syscall` thunk recognition.
   const std::vector<uint32_t> ee_words = {
-      0x24030000u, 0x0000000Cu, 0x03E00008u, 0x00000000u,  // +0x00: RFU000_FullReset (sys 0)
-      0x03E00008u, 0x0000000Cu, 0x00000000u, 0x00000000u,  // +0x10: delay-slot syscall thunk (`jr $ra; syscall`)
-      (0x02u << 26) | (0x00100010u >> 2), 0x24030042u, 0u, 0u,  // +0x20: j thunk; addiu $v1, $zero, 0x42 (SignalSema)
+      0x24030000u,
+      0x0000000Cu,
+      0x03E00008u,
+      0x00000000u,  // +0x00: RFU000_FullReset (sys 0)
+      0x03E00008u,
+      0x0000000Cu,
+      0x00000000u,
+      0x00000000u,  // +0x10: delay-slot syscall thunk (`jr $ra; syscall`)
+      (0x02u << 26) | (0x00100010u >> 2),
+      0x24030042u,
+      0u,
+      0u,  // +0x20: j thunk; addiu $v1, $zero, 0x42 (SignalSema)
   };
   auto ee_plat = Platform::GetByName("ps2-ee");
   auto ebv = make_code_view(ee_plat, 0x00100000, ee_words);
@@ -404,4 +472,108 @@ TEST_CASE("renderer & workflow hardening: SceResult SSA propagation, no < SCE_ER
   vbv->UpdateAnalysisAndWait();
   CHECK_MSG(vbv->GetAnalysisFunction(vu_plat, 0x0010) != nullptr,
             "VU entry discovery must not skip [I] nop | loi 0.0 as NOP padding");
+}
+
+TEST_CASE("MIPS switch workflow recovers bounded jump table in writable .data into native HLIL switch") {
+  // Simulate a PSP ELF where psp-prxgen merged .rodata into writable .data (SegmentWritable):
+  //   0x08804000: sltiu $v0, $a0, 4         // 4 cases
+  //   0x08804004: beq   $v0, $zero, +18     // -> default @ 0x08804050
+  //   0x08804008: nop
+  //   0x0880400C: sll   $v0, $a0, 2
+  //   0x08804010: lui   $v1, 0x0881
+  //   0x08804014: addu  $v0, $v0, $v1
+  //   0x08804018: lw    $v0, 0($v0)         // loads from writable 0x08810000[idx]
+  //   0x0880401C: jr    $v0
+  //   0x08804020: nop
+  //   0x08804024: case 0 -> return 10 (jr $ra; addiu $v0, $zero, 10)
+  //   0x0880402C: case 1 -> return 20
+  //   0x08804034: case 2 -> return 30
+  //   0x0880403C: case 3 -> return 40
+  //   0x08804044: nop; nop; nop
+  //   0x08804050: default -> return -1
+  const std::vector<uint32_t> code_words = {
+      (0x0Bu << 26) | (REG_A0 << 21) | (REG_V0 << 16) | 4u,      // 0x00: sltiu $v0, $a0, 4
+      (0x04u << 26) | (REG_V0 << 21) | (REG_ZERO << 16) | 18u,   // 0x04: beq $v0, $zero, +18 (0x50)
+      0u,                                                        // 0x08: nop
+      (REG_A0 << 16) | (REG_V0 << 11) | (2u << 6),               // 0x0C: sll $v0, $a0, 2
+      (0x0Fu << 26) | (REG_V1 << 16) | 0x0881u,                  // 0x10: lui $v1, 0x0881
+      (REG_V0 << 21) | (REG_V1 << 16) | (REG_V0 << 11) | 0x21u,  // 0x14: addu $v0, $v0, $v1
+      (0x23u << 26) | (REG_V0 << 21) | (REG_V0 << 16) | 0u,      // 0x18: lw $v0, 0($v0)
+      (REG_V0 << 21) | 0x08u,                                    // 0x1C: jr $v0
+      0u,                                                        // 0x20: nop
+      (REG_RA << 21) | 0x08u,
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 10u,  // 0x24: case 0
+      (REG_RA << 21) | 0x08u,
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 20u,  // 0x2C: case 1
+      (REG_RA << 21) | 0x08u,
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 30u,  // 0x34: case 2
+      (REG_RA << 21) | 0x08u,
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 40u,  // 0x3C: case 3
+      0u,
+      0u,
+      0u,  // 0x44..0x4C
+      (REG_RA << 21) | 0x08u,
+      (0x09u << 26) | (REG_ZERO << 21) | (REG_V0 << 16) | 0xFFFFu,  // 0x50: default
+  };
+  const std::vector<uint32_t> tbl_words = {0x08804024u, 0x0880402Cu, 0x08804034u, 0x0880403Cu};
+  auto code_bytes = pack_words(code_words);
+  auto tbl_bytes = pack_words(tbl_words);
+  std::vector<uint8_t> backing = code_bytes;
+  backing.insert(backing.end(), tbl_bytes.begin(), tbl_bytes.end());
+
+  class WritableSwitchView : public BinaryView {
+    Ref<Platform> m_plat;
+    size_t m_code_sz;
+    size_t m_tbl_sz;
+
+   public:
+    WritableSwitchView(BinaryView* parent, Ref<Platform> plat, size_t code_sz, size_t tbl_sz)
+        : BinaryView("Ps2PspWritableSwitchTest", parent->GetFile(), parent),
+          m_plat(std::move(plat)),
+          m_code_sz(code_sz),
+          m_tbl_sz(tbl_sz) {}
+    bool Init() override {
+      SetDefaultArchitecture(m_plat->GetArchitecture());
+      SetDefaultPlatform(m_plat);
+      AddAutoSegment(0x08804000, m_code_sz, 0, m_code_sz, SegmentReadable | SegmentExecutable);
+      AddAutoSection(".text", 0x08804000, m_code_sz, ReadOnlyCodeSectionSemantics);
+      // Intentionally writable .data jump table (mirrors psp-prxgen merged .rodata/.data).
+      AddAutoSegment(0x08810000, m_tbl_sz, m_code_sz, m_tbl_sz, SegmentReadable | SegmentWritable);
+      AddAutoSection(".data", 0x08810000, m_tbl_sz, ReadWriteDataSectionSemantics);
+      m_plat->BinaryViewInit(this);
+      return true;
+    }
+  };
+
+  auto psp_plat = Platform::GetByName("psp-allegrex");
+  REQUIRE(psp_plat != nullptr);
+  Ref<BinaryView> raw = new BinaryData(new FileMetadata(), backing.data(), backing.size());
+  Ref<BinaryView> bv = new WritableSwitchView(raw, psp_plat, code_bytes.size(), tbl_bytes.size());
+  REQUIRE(bv->Init());
+  Settings::Instance()->Set("analysis.linearSweep.autorun", false, bv);
+  Settings::Instance()->Set("analysis.pointerSweep.autorun", false, bv);
+  bv->AddFunctionForAnalysis(psp_plat, 0x08804000);
+  bv->UpdateAnalysisAndWait();
+
+  auto fn = bv->GetAnalysisFunction(psp_plat, 0x08804000);
+  REQUIRE(fn != nullptr);
+  size_t indirect_edges = 0;
+  for (const auto& bb : fn->GetBasicBlocks()) {
+    if (bb->GetEnd() == 0x08804024) {
+      for (const auto& e : bb->GetOutgoingEdges()) {
+        if (e.type == IndirectBranch) ++indirect_edges;
+      }
+    }
+  }
+  CHECK_MSG(indirect_edges == 4, "expected 4 recovered writable-section switch targets, got " << indirect_edges);
+  const std::string hlil = dump_hlil(fn);
+  CHECK_MSG(hlil.find("switch (") != std::string::npos, "expected native HLIL switch statement:\n" << hlil);
+  CHECK_MSG(hlil.find("0x14") != std::string::npos || hlil.find("20") != std::string::npos,
+            "expected switch case body constants in HLIL:\n"
+                << hlil);
+  // Verify reanalysis preserves the recovered switch identically.
+  fn->Reanalyze(FullAutoFunctionUpdate);
+  bv->UpdateAnalysisAndWait();
+  const std::string hlil2 = dump_hlil(fn);
+  CHECK_MSG(hlil2.find("switch (") != std::string::npos, "switch must survive FullAutoFunctionUpdate:\n" << hlil2);
 }

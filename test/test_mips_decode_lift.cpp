@@ -58,7 +58,7 @@ TEST_CASE("strict ISA profile boundaries: R3000A vs R5900 vs Allegrex") {
 
   // R5900-only: daddu, dsrlv, lq, sq, mfsa, ei/di (0x42000038/39), rsqrt.s, madd.s, msub.s
   CHECK(disasm_one(ee, r_op(4, 5, 2, 0, 0x2D)).find("daddu") == 0);
-  CHECK(disasm_one(ee, r_op(4, 5, 2, 0, 0x16)).find("dsrlv") == 0);  // Stock arch_mips misdecoded as paddw!
+  CHECK(disasm_one(ee, r_op(4, 5, 2, 0, 0x16)).find("dsrlv") == 0);
   CHECK(disasm_one(ee, i_op(0x1E, 29, 4, 0x10)).find("lq") == 0);
   CHECK(disasm_one(ee, r_op(0, 0, 2, 0, 0x28)).find("mfsa") == 0);
   CHECK(disasm_one(ee, 0x42000038u) == "ei");
@@ -75,7 +75,8 @@ TEST_CASE("strict ISA profile boundaries: R3000A vs R5900 vs Allegrex") {
   CHECK(disasm_one(ee, 0x46053084u).find("$f2, $f5") != std::string::npos);
   CHECK(disasm_one(psp, 0x46053084u).find("$f2, $f6") != std::string::npos);
 
-  // Allegrex-only scalar ops: clz, clo, madd, msub, max, min, rotr, ext, ins, wsbw, bitrev, mfic, mtic, halt, SPECIAL3 0x18=nop
+  // Allegrex-only scalar ops: clz, clo, madd, msub, max, min, rotr, ext, ins, wsbw, bitrev, mfic, mtic, halt, SPECIAL3
+  // 0x18=nop
   CHECK(disasm_one(psp, r_op(4, 0, 2, 0, 0x16)).find("clz") == 0);
   CHECK(disasm_one(psp, r_op(4, 0, 2, 0, 0x17)).find("clo") == 0);
   CHECK(disasm_one(psp, r_op(4, 5, 0, 0, 0x1C)).find("madd") == 0);
@@ -150,13 +151,14 @@ TEST_CASE("R5900 non-adjacent unaligned sdl/sdr pair fuses into single 8-byte st
   auto ee = Architecture::GetByName("ps2-r5900");
   REQUIRE(ee);
   // sdl $a0, 7($a1); addiu $v0, $zero, 1; sdr $a0, 0($a1); jr $ra; nop
-  auto bv = make_arch_code_view(ee, 0x100000, {
-      i_op(0x2C, REG_A1, REG_A0, 7),
-      i_op(0x09, REG_ZERO, REG_V0, 1),
-      i_op(0x2D, REG_A1, REG_A0, 0),
-      r_op(REG_RA, 0, 0, 0, 0x08),
-      0x00000000u,
-  });
+  auto bv = make_arch_code_view(ee, 0x100000,
+                                {
+                                    i_op(0x2C, REG_A1, REG_A0, 7),
+                                    i_op(0x09, REG_ZERO, REG_V0, 1),
+                                    i_op(0x2D, REG_A1, REG_A0, 0),
+                                    r_op(REG_RA, 0, 0, 0, 0x08),
+                                    0x00000000u,
+                                });
   auto funcs = bv->GetAnalysisFunctionList();
   REQUIRE(funcs.size() == 1);
   auto llil = funcs[0]->GetLowLevelIL();
@@ -197,27 +199,29 @@ TEST_CASE("R5900 branch-likely switch table resolves all 4 targets cleanly") {
   //   case3 @ 0x10003c (2 insns: jr $ra; li $v0, 40)
   //   default @ 0x100044 (2 insns: jr $ra; addiu $v0, $v0, 1) -> offset from 0x100008 = 0x3C = 15 words!
   auto ro = pack_words({0x100024u, 0x10002Cu, 0x100034u, 0x10003Cu});
-  auto bv = make_arch_code_view(ee, 0x100000, {
-      i_op(0x0B, REG_V0, REG_A0, 4),        // 0x100000: sltiu $a0, $v0, 4
-      i_op(0x14, REG_A0, REG_ZERO, 15),     // 0x100004: beql $a0, $zero, 0x100044
-      i_op(0x0F, 0, REG_V0, 0x002F),        // 0x100008: lui $v0, 0x2f (delay slot!)
-      r_op(0, REG_V0, REG_V0, 2, 0x00),     // 0x10000c: sll $v0, $v0, 2
-      i_op(0x0F, 0, REG_V1, 0x0020),        // 0x100010: lui $v1, 0x20
-      r_op(REG_V1, REG_V0, REG_V1, 0, 0x21),// 0x100014: addu $v1, $v1, $v0
-      i_op(0x23, REG_V1, REG_V1, 0),        // 0x100018: lw $v1, 0($v1)
-      r_op(REG_V1, 0, 0, 0, 0x08),          // 0x10001c: jr $v1
-      0x00000000u,                          // 0x100020: nop
-      r_op(REG_RA, 0, 0, 0, 0x08),          // 0x100024: case 0
-      i_op(0x09, REG_ZERO, REG_V0, 10),
-      r_op(REG_RA, 0, 0, 0, 0x08),          // 0x10002c: case 1
-      i_op(0x09, REG_ZERO, REG_V0, 20),
-      r_op(REG_RA, 0, 0, 0, 0x08),          // 0x100034: case 2
-      i_op(0x09, REG_ZERO, REG_V0, 30),
-      r_op(REG_RA, 0, 0, 0, 0x08),          // 0x10003c: case 3
-      i_op(0x09, REG_ZERO, REG_V0, 40),
-      r_op(REG_RA, 0, 0, 0, 0x08),          // 0x100044: default
-      i_op(0x09, REG_V0, REG_V0, 1),
-  }, ro, 0x200000);
+  auto bv = make_arch_code_view(ee, 0x100000,
+                                {
+                                    i_op(0x0B, REG_V0, REG_A0, 4),          // 0x100000: sltiu $a0, $v0, 4
+                                    i_op(0x14, REG_A0, REG_ZERO, 15),       // 0x100004: beql $a0, $zero, 0x100044
+                                    i_op(0x0F, 0, REG_V0, 0x002F),          // 0x100008: lui $v0, 0x2f (delay slot!)
+                                    r_op(0, REG_V0, REG_V0, 2, 0x00),       // 0x10000c: sll $v0, $v0, 2
+                                    i_op(0x0F, 0, REG_V1, 0x0020),          // 0x100010: lui $v1, 0x20
+                                    r_op(REG_V1, REG_V0, REG_V1, 0, 0x21),  // 0x100014: addu $v1, $v1, $v0
+                                    i_op(0x23, REG_V1, REG_V1, 0),          // 0x100018: lw $v1, 0($v1)
+                                    r_op(REG_V1, 0, 0, 0, 0x08),            // 0x10001c: jr $v1
+                                    0x00000000u,                            // 0x100020: nop
+                                    r_op(REG_RA, 0, 0, 0, 0x08),            // 0x100024: case 0
+                                    i_op(0x09, REG_ZERO, REG_V0, 10),
+                                    r_op(REG_RA, 0, 0, 0, 0x08),  // 0x10002c: case 1
+                                    i_op(0x09, REG_ZERO, REG_V0, 20),
+                                    r_op(REG_RA, 0, 0, 0, 0x08),  // 0x100034: case 2
+                                    i_op(0x09, REG_ZERO, REG_V0, 30),
+                                    r_op(REG_RA, 0, 0, 0, 0x08),  // 0x10003c: case 3
+                                    i_op(0x09, REG_ZERO, REG_V0, 40),
+                                    r_op(REG_RA, 0, 0, 0, 0x08),  // 0x100044: default
+                                    i_op(0x09, REG_V0, REG_V0, 1),
+                                },
+                                ro, 0x200000);
 
   auto funcs = bv->GetAnalysisFunctionList();
   REQUIRE(funcs.size() == 1);
@@ -229,12 +233,13 @@ TEST_CASE("R5900 COP1 uses dedicated facc and lifts msub.s as FloatSub (not Floa
   auto ee = Architecture::GetByName("ps2-r5900");
   REQUIRE(ee);
   // mula.s $f0, $f1 (0x4601001A); msub.s $f2, $f3, $f4 (0x4604189D); jr $ra; nop
-  auto bv = make_arch_code_view(ee, 0x100000, {
-      (17u << 26) | (16u << 21) | (1u << 16) | (0u << 11) | 0x1Au,
-      (17u << 26) | (16u << 21) | (4u << 16) | (3u << 11) | (2u << 6) | 0x1Du,
-      r_op(REG_RA, 0, 0, 0, 0x08),
-      0u,
-  });
+  auto bv = make_arch_code_view(ee, 0x100000,
+                                {
+                                    (17u << 26) | (16u << 21) | (1u << 16) | (0u << 11) | 0x1Au,
+                                    (17u << 26) | (16u << 21) | (4u << 16) | (3u << 11) | (2u << 6) | 0x1Du,
+                                    r_op(REG_RA, 0, 0, 0, 0x08),
+                                    0u,
+                                });
   auto funcs = bv->GetAnalysisFunctionList();
   REQUIRE(funcs.size() == 1);
   auto lifted = funcs[0]->GetLiftedIL();
@@ -284,8 +289,8 @@ TEST_CASE("R5900 MMI decodes and lifts 128-bit logic, HI1/LO1, and packed SIMD w
   CHECK(disasm_one(ee, mult1_w).find("mult1") == 0);
   CHECK(disasm_one(ee, pmflo_w).find("pmflo") == 0);
 
-  auto bv = make_arch_code_view(ee, 0x100000,
-                                {por_w, pcpyld_w, paddw_w, mult1_w, pmflo_w, r_op(REG_RA, 0, 0, 0, 0x08), 0u});
+  auto bv =
+      make_arch_code_view(ee, 0x100000, {por_w, pcpyld_w, paddw_w, mult1_w, pmflo_w, r_op(REG_RA, 0, 0, 0, 0x08), 0u});
   auto funcs = bv->GetAnalysisFunctionList();
   REQUIRE(funcs.size() == 1);
   auto lifted = funcs[0]->GetLiftedIL();
@@ -334,8 +339,8 @@ TEST_CASE("R5900 VU0 COP2 Macro decodes and lifts lqc2/sqc2, qmfc2, vf0 const, v
   CHECK(disasm_one(ee, vclipw).find("vclipw") == 0);
   CHECK(disasm_one(ee, sqc2).find("sqc2") == 0);
 
-  auto bv = make_arch_code_view(ee, 0x100000,
-                                {lqc2, vadd, vopmula, vopmsub, vclipw, sqc2, r_op(REG_RA, 0, 0, 0, 0x08), 0u});
+  auto bv =
+      make_arch_code_view(ee, 0x100000, {lqc2, vadd, vopmula, vopmsub, vclipw, sqc2, r_op(REG_RA, 0, 0, 0, 0x08), 0u});
   auto funcs = bv->GetAnalysisFunctionList();
   REQUIRE(funcs.size() == 1);
   auto lifted = funcs[0]->GetLiftedIL();
@@ -393,7 +398,7 @@ TEST_CASE("standalone GetInstructionLowLevelIL tolerates functionless LowLevelIL
   CHECK(vu->GetInstructionLowLevelIL(vu_b, 0x0000, vlen, *bare_vu_il));
 }
 
-TEST_CASE("MIPS core hardening: jr $ra + lq delay slot isolation, bltzal mid-block, jalr CFG & $zero, patcher guards") {
+TEST_CASE("MIPS core: jr $ra + lq delay slot isolation, bltzal mid-block, jalr CFG & $zero, patcher guards") {
   auto ee = Architecture::GetByName("ps2-r5900");
   auto psp = Architecture::GetByName("psp-allegrex");
   REQUIRE(ee && psp);
@@ -500,7 +505,7 @@ TEST_CASE("MIPS core hardening: jr $ra + lq delay slot isolation, bltzal mid-blo
   CHECK(!ee->IsSkipAndReturnValuePatchAvailable(beql_b.data(), 0x00100000, 4));
 }
 
-TEST_CASE("MIPS deep-audit: clean branch temps, no-op block safety, sp lq/sq frame folding, bltzal noreturn") {
+TEST_CASE("MIPS lifting: clean branch temps, no-op block safety, sp lq/sq frame folding, bltzal noreturn") {
   auto ee = Architecture::GetByName("ps2-r5900");
   auto iop = Architecture::GetByName("ps2-iop");
   REQUIRE(ee != nullptr && iop != nullptr);
@@ -580,4 +585,41 @@ TEST_CASE("MIPS deep-audit: clean branch temps, no-op block safety, sp lq/sq fra
     if (bb->GetStart() <= 0x00100208 && bb->GetEnd() > 0x00100208) reached_ret = true;
   }
   CHECK_MSG(reached_ret, "ConditionalCall bltzal to noreturn callee must keep fallthrough block 0x00100208");
+
+  // 4) Profile-scoped intrinsics: ps2-iop exposes neither R5900 MMI/VU0 nor PSP VFPU intrinsics.
+  const auto iop_intrins = iop->GetAllIntrinsics();
+  auto has_intrin = [&](uint32_t id) {
+    return std::find(iop_intrins.begin(), iop_intrins.end(), id) != iop_intrins.end();
+  };
+  CHECK(!has_intrin(INTRIN_MMI_PADDW));
+  CHECK(!has_intrin(INTRIN_VFPU_FLUSH));
+  CHECK(!has_intrin(INTRIN_VU0_RNEXT));
+  CHECK(has_intrin(INTRIN_MFC0));
+
+  // 5) R5900 COP2 VR dataflow: vrinit -> vrnext -> vrget reads and writes REG_VR consistently.
+  const uint32_t vrinit_v1 = (0x12u << 26) | (0x10u << 21) | (1u << 11) | (0x10u << 6) | 0x3Eu;
+  const uint32_t vrnext_v2 = (0x12u << 26) | (0x18u << 21) | (2u << 16) | (0x10u << 6) | 0x3Cu;
+  const uint32_t vrget_v3 = (0x12u << 26) | (0x18u << 21) | (3u << 16) | (0x10u << 6) | 0x3Du;
+  auto bv4 = make_arch_code_view(ee, 0x00100300, {vrinit_v1, vrnext_v2, vrget_v3, jr_ra, 0u});
+  auto funcs4 = bv4->GetAnalysisFunctionList();
+  REQUIRE(funcs4.size() == 1);
+  auto il4 = funcs4[0]->GetLiftedIL();
+  REQUIRE(il4 != nullptr);
+  int vr_writes = 0;
+  int vr_reads = 0;
+  for (size_t i = 0; i < il4->GetInstructionCount(); ++i) {
+    auto ins = il4->GetInstruction(i);
+    if (ins.operation == LLIL_SET_REG && ins.GetDestRegister<LLIL_SET_REG>() == REG_VR) ++vr_writes;
+    if (ins.operation == LLIL_INTRINSIC) {
+      for (const auto& out : ins.GetOutputRegisterOrFlagList<LLIL_INTRINSIC>()) {
+        if (out.IsRegister() && out.GetRegister() == REG_VR) ++vr_writes;
+      }
+    }
+    ins.VisitExprs([&](const LowLevelILInstruction& e) {
+      if (e.operation == LLIL_REG && e.GetSourceRegister<LLIL_REG>() == REG_VR) ++vr_reads;
+      return true;
+    });
+  }
+  CHECK_MSG(vr_writes == 2, "expected 2 REG_VR writes (vrinit + vrnext), got " << vr_writes);
+  CHECK_MSG(vr_reads == 3, "expected 3 REG_VR reads (vrnext input + lane store + vrget), got " << vr_reads);
 }

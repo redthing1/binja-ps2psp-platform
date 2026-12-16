@@ -1,10 +1,9 @@
 #include "abi/psp_cc.hpp"
 
 #include <algorithm>
-#include <array>
-#include <set>
 #include <vector>
 
+#include "abi/abi_common.hpp"
 #include "mips/mips_types.hpp"
 
 using namespace BinaryNinja;
@@ -13,52 +12,6 @@ using namespace ps2psp::mips;
 namespace ps2psp::abi {
 
 namespace {
-
-constexpr std::array<uint32_t, 8> kPspIntArgs = {
-    REG_A0, REG_A1, REG_A2, REG_A3, REG_T0, REG_T1, REG_T2, REG_T3,
-};
-constexpr std::array<uint32_t, 8> kPspFloatArgs = {
-    REG_F0 + 12, REG_F0 + 13, REG_F0 + 14, REG_F0 + 15,
-    REG_F0 + 16, REG_F0 + 17, REG_F0 + 18, REG_F0 + 19,
-};
-
-Ref<Type> resolve_named(BinaryView* view, Ref<Type> t) {
-  std::set<std::string> seen;
-  while (t && t->GetClass() == NamedTypeReferenceClass && view) {
-    auto ntr = t->GetNamedTypeReference();
-    if (!ntr) break;
-    const std::string key = ntr->GetTypeId().empty() ? ntr->GetName().GetString() : ntr->GetTypeId();
-    if (!seen.insert(key).second) break;
-    auto d = t->DerefNamedTypeReference(view);
-    if (!d) break;
-    t = d;
-  }
-  return t;
-}
-
-bool is_f32_scalar(BinaryView* view, Ref<Type> t) {
-  t = resolve_named(view, std::move(t));
-  return t && t->IsFloat() && t->GetWidth() == 4;
-}
-
-int64_t align_up(int64_t v, int64_t a) {
-  if (a <= 1) return v;
-  const int64_t r = v % a;
-  return r ? (v + (a - r)) : v;
-}
-
-RegisterValue query_gp_metadata(Function* func) {
-  RegisterValue rv;
-  if (!func) return rv;
-  Ref<BinaryView> bv = func->GetView();
-  if (!bv) return rv;
-  Ref<Metadata> md = bv->QueryMetadata("ps2psp.gp");
-  if (md && md->IsUnsignedInteger()) {
-    rv.state = ConstantPointerValue;
-    rv.value = static_cast<int64_t>(md->GetUnsignedInteger());
-  }
-  return rv;
-}
 
 // ---------------------------------------------------------------------------
 // 1. PSP Allegrex EABI32 (8 int regs, 8 4B float regs, all 12 $f20..$f31 saved,
@@ -70,9 +23,8 @@ class PspEabi32Convention final : public CallingConvention {
 
   std::vector<uint32_t> GetCallerSavedRegisters() override {
     std::vector<uint32_t> r = {
-        REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3,
-        REG_T0, REG_T1, REG_T2, REG_T3, REG_T4, REG_T5, REG_T6, REG_T7,
-        REG_T8, REG_T9, REG_RA, REG_LO, REG_HI,
+        REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3, REG_T0, REG_T1, REG_T2,
+        REG_T3, REG_T4, REG_T5, REG_T6, REG_T7, REG_T8, REG_T9, REG_RA, REG_LO, REG_HI,
     };
     for (uint32_t f = 0; f < 20; ++f) r.push_back(fpr_reg(f));
     return r;
@@ -80,19 +32,16 @@ class PspEabi32Convention final : public CallingConvention {
 
   std::vector<uint32_t> GetCalleeSavedRegisters() override {
     std::vector<uint32_t> r = {
-        REG_S0, REG_S1, REG_S2, REG_S3, REG_S4, REG_S5, REG_S6, REG_S7,
-        REG_FP, REG_SP, REG_GP,
+        REG_S0, REG_S1, REG_S2, REG_S3, REG_S4, REG_S5, REG_S6, REG_S7, REG_FP, REG_SP, REG_GP,
     };
     // Commercial Sony PSP EABI32 saves ALL 12 FPRs $f20..$f31!
     for (uint32_t f = 20; f <= 31; ++f) r.push_back(fpr_reg(f));
     return r;
   }
 
-  std::vector<uint32_t> GetIntegerArgumentRegisters() override {
-    return {kPspIntArgs.begin(), kPspIntArgs.end()};
-  }
+  std::vector<uint32_t> GetIntegerArgumentRegisters() override { return {kMips8IntArgs.begin(), kMips8IntArgs.end()}; }
   std::vector<uint32_t> GetFloatArgumentRegisters() override {
-    return {kPspFloatArgs.begin(), kPspFloatArgs.end()};
+    return {kMips8FloatArgs.begin(), kMips8FloatArgs.end()};
   }
   bool AreArgumentRegistersSharedIndex() override { return false; }
   bool IsStackReservedForArgumentRegisters() override { return false; }
@@ -146,17 +95,15 @@ class PspEabi32Convention final : public CallingConvention {
 
     if (returnValue.has_value() && returnValue->indirect) ++ic;
 
-    auto reg_allowed = [&](uint32_t r) {
-      return !permittedRegs.has_value() || permittedRegs->contains(r);
-    };
+    auto reg_allowed = [&](uint32_t r) { return !permittedRegs.has_value() || permittedRegs->contains(r); };
 
     for (const auto& p : params) {
       auto t = resolve_named(view, p.type.GetValue());
       const size_t w = t ? std::max<size_t>(1, t->GetWidth()) : 4;
 
       if (is_f32_scalar(view, t)) {
-        if (fc < kPspFloatArgs.size() && reg_allowed(kPspFloatArgs[fc])) {
-          locs.emplace_back(Variable::Register(kPspFloatArgs[fc]));
+        if (fc < kMips8FloatArgs.size() && reg_allowed(kMips8FloatArgs[fc])) {
+          locs.emplace_back(Variable::Register(kMips8FloatArgs[fc]));
           ++fc;
           continue;
         }
@@ -167,8 +114,8 @@ class PspEabi32Convention final : public CallingConvention {
       }
 
       if (w <= 4) {
-        if (ic < kPspIntArgs.size() && reg_allowed(kPspIntArgs[ic])) {
-          locs.emplace_back(Variable::Register(kPspIntArgs[ic]));
+        if (ic < kMips8IntArgs.size() && reg_allowed(kMips8IntArgs[ic])) {
+          locs.emplace_back(Variable::Register(kMips8IntArgs[ic]));
           ++ic;
           continue;
         }
@@ -179,14 +126,16 @@ class PspEabi32Convention final : public CallingConvention {
       }
 
       if (w <= 8) {
-        // EABI32 aligns 8-byte SceInt64 / SceOff / soft-float double to even-odd GPR pairs!
-        if (ic & 1u) ++ic;
-        if (ic + 1 < kPspIntArgs.size() && reg_allowed(kPspIntArgs[ic]) && reg_allowed(kPspIntArgs[ic + 1])) {
+        // EABI32 aligns 8-byte SceInt64 / SceOff / soft-float double to even-odd GPR pairs.
+        // Only advance `ic` when the aligned pair is permitted; otherwise spill without burning an odd slot.
+        const size_t aligned_ic = (ic + 1u) & ~1u;
+        if (aligned_ic + 1 < kMips8IntArgs.size() && reg_allowed(kMips8IntArgs[aligned_ic]) &&
+            reg_allowed(kMips8IntArgs[aligned_ic + 1])) {
           locs.emplace_back(std::vector<ValueLocationComponent>{
-              ValueLocationComponent(Variable::Register(kPspIntArgs[ic]), 0, 4),
-              ValueLocationComponent(Variable::Register(kPspIntArgs[ic + 1]), 4, 4),
+              ValueLocationComponent(Variable::Register(kMips8IntArgs[aligned_ic]), 0, 4),
+              ValueLocationComponent(Variable::Register(kMips8IntArgs[aligned_ic + 1]), 4, 4),
           });
-          ic += 2;
+          ic = aligned_ic + 2;
           continue;
         }
         stack_off = align_up(stack_off, 8);
@@ -196,8 +145,8 @@ class PspEabi32Convention final : public CallingConvention {
       }
 
       // >8B aggregate passed indirectly by pointer
-      if (ic < kPspIntArgs.size() && reg_allowed(kPspIntArgs[ic])) {
-        locs.emplace_back(Variable::Register(kPspIntArgs[ic]), true);
+      if (ic < kMips8IntArgs.size() && reg_allowed(kMips8IntArgs[ic])) {
+        locs.emplace_back(Variable::Register(kMips8IntArgs[ic]), true);
         ++ic;
       } else {
         stack_off = align_up(stack_off, 4);
@@ -220,9 +169,8 @@ class PspSyscallConvention final : public CallingConvention {
 
   std::vector<uint32_t> GetCallerSavedRegisters() override {
     std::vector<uint32_t> r = {
-        REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3,
-        REG_T0, REG_T1, REG_T2, REG_T3, REG_T4, REG_T5, REG_T6, REG_T7,
-        REG_T8, REG_T9, REG_LO, REG_HI, REG_SYSCALL_NUM,
+        REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3, REG_T0, REG_T1, REG_T2,
+        REG_T3, REG_T4, REG_T5, REG_T6, REG_T7, REG_T8, REG_T9, REG_LO, REG_HI, REG_SYSCALL_NUM,
     };
     for (uint32_t f = 0; f < 20; ++f) r.push_back(fpr_reg(f));
     return r;
@@ -238,7 +186,7 @@ class PspSyscallConvention final : public CallingConvention {
     return {REG_SYSCALL_NUM, REG_A0, REG_A1, REG_A2, REG_A3, REG_T0, REG_T1, REG_T2, REG_T3};
   }
   std::vector<uint32_t> GetFloatArgumentRegisters() override {
-    return {kPspFloatArgs.begin(), kPspFloatArgs.end()};
+    return {kMips8FloatArgs.begin(), kMips8FloatArgs.end()};
   }
   uint32_t GetIntegerReturnValueRegister() override { return REG_V0; }
   uint32_t GetHighIntegerReturnValueRegister() override { return REG_V1; }

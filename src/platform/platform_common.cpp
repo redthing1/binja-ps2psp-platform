@@ -1,4 +1,4 @@
-#include "platform/clang_target.hpp"
+#include "platform/platform_common.hpp"
 
 #include <cctype>
 #include <string_view>
@@ -20,8 +20,10 @@ std::vector<std::string> split_args(std::string_view s) {
   int depth = 0;
   size_t start = 0;
   for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '(') ++depth;
-    else if (s[i] == ')') --depth;
+    if (s[i] == '(')
+      ++depth;
+    else if (s[i] == ')')
+      --depth;
     else if (s[i] == ',' && depth == 0) {
       out.push_back(trim(s.substr(start, i - start)));
       start = i + 1;
@@ -35,18 +37,17 @@ std::vector<std::string> split_args(std::string_view s) {
 }
 
 bool is_c_type_keyword(std::string_view tok) {
-  return tok == "void" || tok == "char" || tok == "short" || tok == "int" || tok == "long" ||
-         tok == "float" || tok == "double" || tok == "signed" || tok == "unsigned" ||
-         tok == "const" || tok == "volatile" || tok == "struct" || tok == "union" || tok == "enum" ||
-         tok == "int8_t" || tok == "uint8_t" || tok == "int16_t" || tok == "uint16_t" ||
-         tok == "int32_t" || tok == "uint32_t" || tok == "int64_t" || tok == "uint64_t";
+  return tok == "void" || tok == "char" || tok == "short" || tok == "int" || tok == "long" || tok == "float" ||
+         tok == "double" || tok == "signed" || tok == "unsigned" || tok == "const" || tok == "volatile" ||
+         tok == "struct" || tok == "union" || tok == "enum" || tok == "int8_t" || tok == "uint8_t" ||
+         tok == "int16_t" || tok == "uint16_t" || tok == "int32_t" || tok == "uint32_t" || tok == "int64_t" ||
+         tok == "uint64_t";
 }
 
 // Parse a C type expression (and optional trailing parameter name when `extract_name` is true).
-std::pair<Ref<Type>, std::string> parse_c_type(
-    std::string_view raw,
-    const std::unordered_map<std::string, Ref<Type>>& named_types,
-    bool extract_name) {
+std::pair<Ref<Type>, std::string> parse_c_type(std::string_view raw,
+                                               const std::unordered_map<std::string, Ref<Type>>& named_types,
+                                               bool extract_name) {
   std::string s = trim(raw);
   if (s.empty()) return {Type::IntegerType(4, true), ""};
 
@@ -135,9 +136,12 @@ std::pair<Ref<Type>, std::string> parse_c_type(
     } else if (b == "char") {
       base = Type::IntegerType(1, !is_unsigned);
     } else if (b == "int") {
-      if (is_short) base = Type::IntegerType(2, !is_unsigned);
-      else if (long_count >= 2) base = Type::IntegerType(8, !is_unsigned);
-      else base = Type::IntegerType(4, !is_unsigned);
+      if (is_short)
+        base = Type::IntegerType(2, !is_unsigned);
+      else if (long_count >= 2)
+        base = Type::IntegerType(8, !is_unsigned);
+      else
+        base = Type::IntegerType(4, !is_unsigned);
     } else if (b == "float") {
       base = Type::FloatType(4);
     } else if (b == "double") {
@@ -162,10 +166,14 @@ std::pair<Ref<Type>, std::string> parse_c_type(
       base = Type::IntegerType(4, !is_unsigned);
     }
   } else if (base_toks.empty()) {
-    if (is_short) base = Type::IntegerType(2, !is_unsigned);
-    else if (long_count >= 2) base = Type::IntegerType(8, !is_unsigned);
-    else if (long_count == 1 || is_unsigned || is_signed) base = Type::IntegerType(4, !is_unsigned);
-    else base = Type::IntegerType(4, true);
+    if (is_short)
+      base = Type::IntegerType(2, !is_unsigned);
+    else if (long_count >= 2)
+      base = Type::IntegerType(8, !is_unsigned);
+    else if (long_count == 1 || is_unsigned || is_signed)
+      base = Type::IntegerType(4, !is_unsigned);
+    else
+      base = Type::IntegerType(4, true);
   } else {
     base = Type::IntegerType(4, !is_unsigned);
   }
@@ -199,13 +207,9 @@ void adjust_clang_target(Ref<TypeParser> parser, std::vector<std::string>& argum
   }
 }
 
-Ref<Type> parse_sdk_prototype(
-    const char* proto,
-    Ref<CallingConvention> cc,
-    const std::unordered_map<std::string, Ref<Type>>& named_types,
-    bool noreturn,
-    bool is_syscall,
-    uint32_t syscall_id) {
+Ref<Type> parse_sdk_prototype(const char* proto, Ref<CallingConvention> cc,
+                              const std::unordered_map<std::string, Ref<Type>>& named_types, bool noreturn,
+                              bool is_syscall, uint32_t syscall_id) {
   if (!proto || !proto[0]) return nullptr;
   const std::string_view sv(proto);
   const size_t lp = sv.find('(');
@@ -245,6 +249,78 @@ Ref<Type> parse_sdk_prototype(
   if (noreturn) tb.SetFunctionCanReturn(false);
   if (is_syscall) tb.SetSystemCall(true, syscall_id);
   return tb.Finalize();
+}
+
+void register_ps2_sif_types(TypeLibrary* tl, std::unordered_map<std::string, Ref<Type>>& types) {
+  auto u32 = Type::IntegerType(4, false);
+  auto i32 = Type::IntegerType(4, true);
+  auto pvoid = Type::PointerType(4, Type::VoidType());
+  auto reg_type = [&](const char* name, Ref<Type> t) {
+    tl->AddNamedType(QualifiedName(name), t);
+    types[name] = t;
+  };
+
+  {
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(pvoid, "src", 0x00);
+    sb.AddMemberAtOffset(pvoid, "dest", 0x04);
+    sb.AddMemberAtOffset(i32, "size", 0x08);
+    sb.AddMemberAtOffset(i32, "attr", 0x0C);
+    sb.SetWidth(0x10);
+    reg_type("SifDmaTransfer_t", Type::StructureType(sb.Finalize()));
+  }
+  {
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(u32, "psize_dsize", 0x00);
+    sb.AddMemberAtOffset(pvoid, "dest", 0x04);
+    sb.AddMemberAtOffset(i32, "cid", 0x08);
+    sb.AddMemberAtOffset(u32, "opt", 0x0C);
+    sb.SetWidth(0x10);
+    reg_type("SifCmdHeader_t", Type::StructureType(sb.Finalize()));
+  }
+  {
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(pvoid, "pkt_addr", 0x00);
+    sb.AddMemberAtOffset(u32, "rpc_id", 0x04);
+    sb.AddMemberAtOffset(i32, "sema_id", 0x08);
+    sb.AddMemberAtOffset(u32, "mode", 0x0C);
+    sb.SetWidth(0x10);
+    reg_type("SifRpcHeader_t", Type::StructureType(sb.Finalize()));
+  }
+  {
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(Type::NamedType(QualifiedName("SifRpcHeader_t"), types["SifRpcHeader_t"]), "hdr", 0x00);
+    sb.AddMemberAtOffset(u32, "command", 0x10);
+    sb.AddMemberAtOffset(pvoid, "buff", 0x14);
+    sb.AddMemberAtOffset(pvoid, "cbuff", 0x18);
+    sb.AddMemberAtOffset(pvoid, "end_function", 0x1C);
+    sb.AddMemberAtOffset(pvoid, "end_param", 0x20);
+    sb.AddMemberAtOffset(pvoid, "server", 0x24);
+    sb.SetWidth(0x28);
+    reg_type("SifRpcClientData_t", Type::StructureType(sb.Finalize()));
+  }
+  {
+    StructureBuilder sb;
+    sb.AddMemberAtOffset(i32, "sid", 0x00);
+    sb.AddMemberAtOffset(pvoid, "func", 0x04);
+    sb.AddMemberAtOffset(pvoid, "buff", 0x08);
+    sb.AddMemberAtOffset(i32, "size", 0x0C);
+    sb.AddMemberAtOffset(pvoid, "cfunc", 0x10);
+    sb.AddMemberAtOffset(pvoid, "cbuff", 0x14);
+    sb.AddMemberAtOffset(i32, "size2", 0x18);
+    sb.AddMemberAtOffset(pvoid, "client", 0x1C);
+    sb.AddMemberAtOffset(pvoid, "pkt_addr", 0x20);
+    sb.AddMemberAtOffset(i32, "rpc_number", 0x24);
+    sb.AddMemberAtOffset(pvoid, "receive", 0x28);
+    sb.AddMemberAtOffset(i32, "rsize", 0x2C);
+    sb.AddMemberAtOffset(i32, "rmode", 0x30);
+    sb.AddMemberAtOffset(i32, "rid", 0x34);
+    sb.AddMemberAtOffset(pvoid, "link", 0x38);
+    sb.AddMemberAtOffset(pvoid, "next", 0x3C);
+    sb.AddMemberAtOffset(pvoid, "base", 0x40);
+    sb.SetWidth(0x44);
+    reg_type("SifRpcServerData_t", Type::StructureType(sb.Finalize()));
+  }
 }
 
 }  // namespace ps2psp::platform

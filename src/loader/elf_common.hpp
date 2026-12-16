@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "binaryninjaapi.h"
+#include "util.hpp"
 
 namespace ps2psp::loader {
 
@@ -25,7 +26,6 @@ constexpr uint32_t kPtPspRel2 = 0x700000A1;
 
 constexpr uint32_t kShtSymtab = 2;
 constexpr uint32_t kShtStrtab = 3;
-constexpr uint32_t kShtRela = 4;
 constexpr uint32_t kShtNobits = 8;
 constexpr uint32_t kShtRel = 9;
 constexpr uint32_t kShtMipsReginfo = 0x70000006;
@@ -93,7 +93,6 @@ struct Elf32Sym {
   uint16_t st_shndx = 0;
 
   uint8_t type() const { return st_info & 0x0Fu; }
-  uint8_t bind() const { return st_info >> 4; }
 };
 
 struct Elf32Image {
@@ -119,22 +118,26 @@ struct SectionPermRange {
   uint32_t bn_flags = 0;
 };
 
-inline uint16_t rd_u16_le(const uint8_t* p) {
-  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-inline uint32_t rd_u32_le(const uint8_t* p) {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
-}
-inline void wr_u32_le(uint8_t* p, uint32_t v) {
-  p[0] = static_cast<uint8_t>(v & 0xFFu);
-  p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-  p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-  p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
-}
-inline int32_t sext16(uint32_t v) { return static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFFu)); }
+struct LoadedSeg {
+  size_t phdr_index = 0;
+  uint32_t orig_vaddr = 0;
+  uint32_t mapped_vaddr = 0;
+  uint32_t filesz = 0;
+  uint32_t memsz = 0;
+  std::vector<uint8_t> data;
+};
 
-// Fast header-only ELF32 LE check for BinaryViewType::IsTypeValidForData.
+// Rebase a virtual address through a loaded segment list (falling back to primary segment delta).
+uint64_t rebase_from_segs(const std::vector<LoadedSeg>& segs, uint32_t orig_v);
+
+// Build PT_LOAD segments for a relocatable or fixed-address ELF, copying file bytes when `copy_data` is true.
+std::vector<LoadedSeg> build_loaded_segments(BinaryNinja::BinaryView* raw, const Elf32Image& elf, bool relocate,
+                                             uint32_t reloc_base, bool copy_data);
+
+// Import all named types from a platform's TypeLibrary into `view` (preserves typedefs for HLIL/Data renderers).
+void import_typelib_types(BinaryNinja::BinaryView* view, BinaryNinja::Platform* plat, const char* lib_name);
+
+// Fast header-only ELF32 LE check.
 bool parse_elf32_ehdr(BinaryNinja::BinaryView* raw, Elf32Ehdr& out);
 
 // Full bounds-checked ELF32 LE parser (ehdr, phdrs, shdrs + names, optional .symtab).

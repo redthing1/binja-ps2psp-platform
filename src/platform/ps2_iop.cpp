@@ -4,23 +4,13 @@
 #include <unordered_map>
 
 #include "data/ps2_iop_ordinals.hpp"
-#include "platform/clang_target.hpp"
+#include "platform/platform_common.hpp"
 
 using namespace BinaryNinja;
 
 namespace ps2psp::platform {
 
 namespace {
-
-class Ps2IopPlatform final : public Platform {
- public:
-  explicit Ps2IopPlatform(Architecture* arch) : Platform(arch, "ps2-iop") {}
-
-  void AdjustTypeParserInput(Ref<TypeParser> parser, std::vector<std::string>& arguments,
-                             std::vector<std::pair<std::string, std::string>>&) override {
-    adjust_clang_target(std::move(parser), arguments, "mipsel-unknown-elf");
-  }
-};
 
 void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<CallingConvention> cc) {
   Ref<TypeLibrary> tl = new TypeLibrary(arch, "ps2-iop-sdk");
@@ -172,69 +162,7 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
     reg_type("iop_library_t", Type::StructureType(sb.Finalize()));
   }
 
-  // SIF types on IOP
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(pvoid, "src", 0x00);
-    sb.AddMemberAtOffset(pvoid, "dest", 0x04);
-    sb.AddMemberAtOffset(i32, "size", 0x08);
-    sb.AddMemberAtOffset(i32, "attr", 0x0C);
-    sb.SetWidth(0x10);
-    reg_type("SifDmaTransfer_t", Type::StructureType(sb.Finalize()));
-  }
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(u32, "psize_dsize", 0x00);
-    sb.AddMemberAtOffset(pvoid, "dest", 0x04);
-    sb.AddMemberAtOffset(i32, "cid", 0x08);
-    sb.AddMemberAtOffset(u32, "opt", 0x0C);
-    sb.SetWidth(0x10);
-    reg_type("SifCmdHeader_t", Type::StructureType(sb.Finalize()));
-  }
-  // SIF RPC types on IOP (matching ps2sdk common/include/sifrpc-common.h)
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(pvoid, "pkt_addr", 0x00);
-    sb.AddMemberAtOffset(u32, "rpc_id", 0x04);
-    sb.AddMemberAtOffset(i32, "sema_id", 0x08);
-    sb.AddMemberAtOffset(u32, "mode", 0x0C);
-    sb.SetWidth(0x10);
-    reg_type("SifRpcHeader_t", Type::StructureType(sb.Finalize()));
-  }
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(Type::NamedType(QualifiedName("SifRpcHeader_t"), types["SifRpcHeader_t"]), "hdr", 0x00);
-    sb.AddMemberAtOffset(u32, "command", 0x10);
-    sb.AddMemberAtOffset(pvoid, "buf", 0x14);
-    sb.AddMemberAtOffset(pvoid, "cbuf", 0x18);
-    sb.AddMemberAtOffset(pvoid, "end_function", 0x1C);
-    sb.AddMemberAtOffset(pvoid, "end_param", 0x20);
-    sb.AddMemberAtOffset(pvoid, "server", 0x24);
-    sb.SetWidth(0x28);
-    reg_type("SifRpcClientData_t", Type::StructureType(sb.Finalize()));
-  }
-  {
-    StructureBuilder sb;
-    sb.AddMemberAtOffset(i32, "sid", 0x00);
-    sb.AddMemberAtOffset(pvoid, "func", 0x04);
-    sb.AddMemberAtOffset(pvoid, "buf", 0x08);
-    sb.AddMemberAtOffset(i32, "size", 0x0C);
-    sb.AddMemberAtOffset(pvoid, "cfunc", 0x10);
-    sb.AddMemberAtOffset(pvoid, "cbuf", 0x14);
-    sb.AddMemberAtOffset(i32, "size2", 0x18);
-    sb.AddMemberAtOffset(pvoid, "client", 0x1C);
-    sb.AddMemberAtOffset(pvoid, "pkt_addr", 0x20);
-    sb.AddMemberAtOffset(i32, "rpc_number", 0x24);
-    sb.AddMemberAtOffset(pvoid, "recvbuf", 0x28);
-    sb.AddMemberAtOffset(i32, "rsize", 0x2C);
-    sb.AddMemberAtOffset(i32, "rmode", 0x30);
-    sb.AddMemberAtOffset(i32, "rid", 0x34);
-    sb.AddMemberAtOffset(pvoid, "link", 0x38);
-    sb.AddMemberAtOffset(pvoid, "next", 0x3C);
-    sb.AddMemberAtOffset(pvoid, "base", 0x40);
-    sb.SetWidth(0x44);
-    reg_type("SifRpcServerData_t", Type::StructureType(sb.Finalize()));
-  }
+  register_ps2_sif_types(tl, types);
   {
     StructureBuilder sb;
     sb.AddMemberAtOffset(i32, "thread_id", 0x00);
@@ -247,7 +175,7 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
     reg_type("SifRpcDataQueue_t", Type::StructureType(sb.Finalize()));
   }
 
-  // Register all typed IOP SDK functions in ps2-iop-sdk TypeLibrary!
+  // Register typed IOP SDK functions in ps2-iop-sdk TypeLibrary.
   for (const auto* e = data::ps2_iop_ordinals_begin(); e != data::ps2_iop_ordinals_end(); ++e) {
     if (!e->prototype || !e->prototype[0]) continue;
     Ref<Type> fty = parse_sdk_prototype(e->prototype, cc, types, e->noreturn, false, 0);
@@ -263,7 +191,7 @@ void register_ps2_iop_typelib(Architecture* arch, Ref<Platform> plat, Ref<Callin
 }  // namespace
 
 Ref<Platform> register_ps2_iop_platform(Architecture* iop_arch) {
-  Ref<Platform> plat = new Ps2IopPlatform(iop_arch);
+  Ref<Platform> plat = new MipsElPlatform(iop_arch, "ps2-iop");
   auto o32 = iop_arch->GetCallingConventionByName("ps2-iop-o32");
   plat->RegisterDefaultCallingConvention(o32);
   plat->RegisterCdeclCallingConvention(o32);

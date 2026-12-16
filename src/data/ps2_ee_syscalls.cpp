@@ -12,8 +12,7 @@ namespace {
 const Ps2EeSyscallEntry* lookup_ps2_ee_syscall(int32_t num) {
   const auto* first = std::begin(kPs2EeSyscalls);
   const auto* last = std::end(kPs2EeSyscalls);
-  const auto* it = std::lower_bound(first, last, num,
-                                    [](const Ps2EeSyscallEntry& e, int32_t v) { return e.num < v; });
+  const auto* it = std::lower_bound(first, last, num, [](const Ps2EeSyscallEntry& e, int32_t v) { return e.num < v; });
   if (it != last && it->num == num) return it;
   return nullptr;
 }

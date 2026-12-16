@@ -21,6 +21,22 @@ if(_bn_api_incs)
   set_target_properties(binaryninjaapi PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_bn_api_incs}")
 endif()
 
+add_library(ps2psp_compile_opts INTERFACE)
+if(MSVC)
+  target_compile_options(ps2psp_compile_opts INTERFACE /W4 /WX)
+else()
+  target_compile_options(ps2psp_compile_opts INTERFACE -Wall -Wextra -Werror)
+endif()
+
+if(PS2PSP_SANITIZE)
+  if(MSVC)
+    target_compile_options(ps2psp_compile_opts INTERFACE /fsanitize=address)
+  else()
+    target_compile_options(ps2psp_compile_opts INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(ps2psp_compile_opts INTERFACE -fsanitize=address,undefined)
+  endif()
+endif()
+
 add_library(ps2psp_backend STATIC
   src/mips/mips_decode.cpp
   src/mips/mips_disasm.cpp
@@ -40,7 +56,7 @@ add_library(ps2psp_backend STATIC
   src/data/mmio_tables.cpp
   src/abi/ps2_cc.cpp
   src/abi/psp_cc.cpp
-  src/platform/clang_target.cpp
+  src/platform/platform_common.cpp
   src/platform/ps2_ee.cpp
   src/platform/ps2_iop.cpp
   src/platform/ps2_vu.cpp
@@ -51,43 +67,22 @@ add_library(ps2psp_backend STATIC
   src/loader/ps2_vu_view.cpp
   src/loader/psp_view.cpp
   src/loader/elf_recognizer.cpp
-  src/analysis/ps2_ee_analysis.cpp
-  src/analysis/ps2_iop_analysis.cpp
-  src/analysis/psp_analysis.cpp
-  src/analysis/vu_analysis.cpp
+  src/analysis/mips_switches.cpp
   src/analysis/workflows.cpp
+  src/render/hlil_type_match.cpp
   src/render/psp_renderers.cpp
   src/render/ps2_renderers.cpp
 )
 target_include_directories(ps2psp_backend PUBLIC src)
-target_link_libraries(ps2psp_backend PUBLIC binaryninjaapi ZLIB::ZLIB)
+target_link_libraries(ps2psp_backend PUBLIC binaryninjaapi ZLIB::ZLIB PRIVATE ps2psp_compile_opts)
 set_target_properties(ps2psp_backend PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON
 )
-if(MSVC)
-  target_compile_options(ps2psp_backend PRIVATE /W4 /WX)
-else()
-  target_compile_options(ps2psp_backend PRIVATE -Wall -Wextra -Werror)
-endif()
-
-if(PS2PSP_SANITIZE)
-  if(MSVC)
-    target_compile_options(ps2psp_backend PRIVATE /fsanitize=address)
-  else()
-    target_compile_options(ps2psp_backend PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(ps2psp_backend PUBLIC -fsanitize=address,undefined)
-  endif()
-endif()
 
 add_library(binja_ps2psp_platform SHARED src/plugin.cpp)
-target_link_libraries(binja_ps2psp_platform PRIVATE ps2psp_backend)
-if(MSVC)
-  target_compile_options(binja_ps2psp_platform PRIVATE /W4 /WX)
-else()
-  target_compile_options(binja_ps2psp_platform PRIVATE -Wall -Wextra -Werror)
-endif()
+target_link_libraries(binja_ps2psp_platform PRIVATE ps2psp_backend ps2psp_compile_opts)
 set_target_properties(binja_ps2psp_platform PROPERTIES
   PREFIX ""
   CXX_VISIBILITY_PRESET hidden
@@ -109,12 +104,7 @@ if(BUILD_TESTING)
     src/plugin.cpp
   )
   target_include_directories(ps2psp_platform_test PRIVATE test)
-  target_link_libraries(ps2psp_platform_test PRIVATE ps2psp_backend)
-  if(MSVC)
-    target_compile_options(ps2psp_platform_test PRIVATE /W4 /WX)
-  else()
-    target_compile_options(ps2psp_platform_test PRIVATE -Wall -Wextra -Werror)
-  endif()
+  target_link_libraries(ps2psp_platform_test PRIVATE ps2psp_backend ps2psp_compile_opts)
   set_target_properties(ps2psp_platform_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
   )

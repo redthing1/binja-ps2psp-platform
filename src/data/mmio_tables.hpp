@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 
 #include "binaryninjaapi.h"
@@ -10,7 +9,7 @@ namespace ps2psp::data {
 struct MmioRegEntry {
   uint64_t addr;
   const char* name;
-  uint8_t width;  // 2, 4, 8, or 16 bytes
+  uint8_t width;  // 1, 2, 4, 8, or 16 bytes
 };
 
 const MmioRegEntry* ps2_ee_mmio_begin();

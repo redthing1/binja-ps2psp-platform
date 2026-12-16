@@ -22,7 +22,6 @@ namespace {
 struct Ps2VuHeader {
   uint16_t version = 0;
   uint32_t unit = 1;
-  uint32_t flags = 0;
   uint32_t code_vma = 0;
   uint32_t code_size = 0;
   uint32_t data_size = 0;
@@ -35,12 +34,13 @@ bool parse_ps2_vu_header(BinaryView* raw, Ps2VuHeader& out) {
   if (std::memcmp(h, "PS2VU\0", 6) != 0) return false;
   out.version = rd_u16_le(h + 6);
   out.unit = rd_u32_le(h + 8);
-  out.flags = rd_u32_le(h + 12);
   out.code_vma = rd_u32_le(h + 16);
   out.code_size = rd_u32_le(h + 20);
   out.data_size = rd_u32_le(h + 24);
   if (out.version != 1 || (out.unit != 0 && out.unit != 1)) return false;
   if (out.code_size == 0 || (out.code_size & 7u) != 0 || (out.code_vma & 7u) != 0) return false;
+  const uint64_t micro_limit = (out.unit == 0) ? 0x1000ull : 0x4000ull;
+  if (static_cast<uint64_t>(out.code_vma) + out.code_size > micro_limit) return false;
   const uint64_t need = 32ull + out.code_size + out.data_size;
   return need <= raw->GetLength();
 }

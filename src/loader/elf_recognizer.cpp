@@ -13,8 +13,8 @@ void register_elf_recognizers() {
   Ref<BinaryViewType> elf = BinaryViewType::GetByName("ELF");
   if (!elf) return;
 
-  // Register on EM_MIPS (8), LittleEndian — takes priority over stock arch_mips (altArchId 0x10008)
-  // when a PS2 EE, PS2 IOP IRX, or PSP ELF/PRX is opened via BinaryNinja::Load (stock ELF view).
+  // Register on EM_MIPS (8), LittleEndian so PS2 EE, PS2 IOP IRX, and PSP ELF/PRX images open directly
+  // in Binary Ninja's ELF view with the matching platform (taking precedence over stock arch_mips).
   elf->RegisterPlatformRecognizer(kElfEmMips, LittleEndian, [](BinaryView* view, Metadata*) -> Ref<Platform> {
     if (!view) return nullptr;
     Ref<BinaryView> raw = view->GetParentView();
@@ -32,7 +32,6 @@ void register_elf_recognizers() {
     if (ehdr.e_type == kElfEtScePrx || mach == 0xA2u) {
       return Platform::GetByName("psp-allegrex");
     }
-    // Check program/section headers for PT_SCE_IOPMOD or .rodata.sceModuleInfo
     Elf32Image img;
     if (parse_elf32(raw, img, false)) {
       if (img.find_phdr(kPtSceIopMod)) return Platform::GetByName("ps2-iop");
@@ -41,21 +40,19 @@ void register_elf_recognizers() {
     return nullptr;
   });
 
-  // Finalize stock "ELF" views recognized as ps2-ee / ps2-iop / psp-allegrex so plain bn.load(path)
-  // gets 100% parity with our dedicated BinaryViewTypes (PRX/IRX relocs, RO splitting, .vutext guard,
-  // _gp, Scratchpad/VRAM/MMIO, NID/IOP/DVP tables, and .bndb persistence).
+  // Finalize ELF views recognized as ps2-ee / ps2-iop / psp-allegrex (PRX/IRX relocations, RO section
+  // splitting, .vutext guard, _gp, Scratchpad/VRAM/MMIO, SDK types, NID/IOP/DVP tables, .bndb persistence).
   BinaryViewType::RegisterBinaryViewFinalizationEvent([](BinaryView* view) {
     if (!view || view->GetTypeName() != "ELF") return;
     Ref<Platform> plat = view->GetDefaultPlatform();
     if (!plat) return;
     const std::string pname = plat->GetName();
-    uint64_t entry = 0;
     if (pname == "ps2-ee") {
-      populate_ps2_ee_view(view, true, entry);
+      populate_ps2_ee_view(view);
     } else if (pname == "ps2-iop") {
-      populate_ps2_iop_view(view, true, entry);
+      populate_ps2_iop_view(view);
     } else if (pname == "psp-allegrex") {
-      populate_psp_view(view, true, entry);
+      populate_psp_view(view);
     }
   });
 }

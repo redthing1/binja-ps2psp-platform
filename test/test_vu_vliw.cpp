@@ -34,8 +34,7 @@ std::vector<uint8_t> pack_vu_packets(const std::vector<std::pair<uint32_t, uint3
   return out;
 }
 
-Ref<BinaryView> make_vu_view(Architecture* vu, uint64_t base,
-                             const std::vector<std::pair<uint32_t, uint32_t>>& pkts) {
+Ref<BinaryView> make_vu_view(Architecture* vu, uint64_t base, const std::vector<std::pair<uint32_t, uint32_t>>& pkts) {
   std::vector<uint32_t> words;
   words.reserve(pkts.size() * 2);
   for (auto [lo, hi] : pkts) {
@@ -47,18 +46,17 @@ Ref<BinaryView> make_vu_view(Architecture* vu, uint64_t base,
 
 // Helper encoders for VU upper/lower words
 constexpr uint32_t vu_upper(uint32_t flags_hi, uint32_t dest, uint32_t ft, uint32_t fs, uint32_t fd, uint32_t fn) {
-  return (flags_hi << 27) | ((dest & 0xFu) << 21) | ((ft & 0x1Fu) << 16) | ((fs & 0x1Fu) << 11) |
-         ((fd & 0x1Fu) << 6) | (fn & 0x3Fu);
+  return (flags_hi << 27) | ((dest & 0xFu) << 21) | ((ft & 0x1Fu) << 16) | ((fs & 0x1Fu) << 11) | ((fd & 0x1Fu) << 6) |
+         (fn & 0x3Fu);
 }
 
 constexpr uint32_t vu_lower_40(uint32_t dest, uint32_t it, uint32_t is, uint32_t id, uint32_t sub) {
-  return (0x40u << 25) | ((dest & 0xFu) << 21) | ((it & 0x1Fu) << 16) | ((is & 0x1Fu) << 11) |
-         ((id & 0x1Fu) << 6) | (sub & 0x3Fu);
+  return (0x40u << 25) | ((dest & 0xFu) << 21) | ((it & 0x1Fu) << 16) | ((is & 0x1Fu) << 11) | ((id & 0x1Fu) << 6) |
+         (sub & 0x3Fu);
 }
 
 constexpr uint32_t vu_lower_op(uint32_t op, uint32_t dest, uint32_t it, uint32_t is, uint32_t imm11) {
-  return ((op & 0x7Fu) << 25) | ((dest & 0xFu) << 21) | ((it & 0x1Fu) << 16) | ((is & 0x1Fu) << 11) |
-         (imm11 & 0x7FFu);
+  return ((op & 0x7Fu) << 25) | ((dest & 0xFu) << 21) | ((it & 0x1Fu) << 16) | ((is & 0x1Fu) << 11) | (imm11 & 0x7FFu);
 }
 
 }  // namespace
@@ -198,7 +196,8 @@ TEST_CASE("ps2-vu E-bit executes 1 delay-slot packet before halt and stops CFG")
     if (ins.operation == LLIL_RET) ret_idx = static_cast<int>(i);
   }
   CHECK_MSG(xgkick_idx >= 0, "delay-slot xgkick must be lifted (llil count=" << llil->GetInstructionCount() << ")");
-  CHECK_MSG(ret_idx > xgkick_idx, "return must follow delay-slot xgkick (ret_idx=" << ret_idx << ", xgkick_idx=" << xgkick_idx << ")");
+  CHECK_MSG(ret_idx > xgkick_idx,
+            "return must follow delay-slot xgkick (ret_idx=" << ret_idx << ", xgkick_idx=" << xgkick_idx << ")");
 }
 
 TEST_CASE("ps2-vu VI_BACKUP 1-cycle stale-read branch hazard annotates and lifts pre-write value") {
@@ -246,8 +245,10 @@ TEST_CASE("ps2-vu VI_BACKUP 1-cycle stale-read branch hazard annotates and lifts
     auto ins = lifted->GetInstruction(i);
     if (ins.operation == LLIL_SET_REG) {
       const uint32_t dst = ins.GetDestRegister<LLIL_SET_REG>();
-      if (dst == LLIL_TEMP(22)) save_idx = static_cast<int>(i);
-      else if (dst == vi_reg(1)) dec_idx = static_cast<int>(i);
+      if (dst == LLIL_TEMP(22))
+        save_idx = static_cast<int>(i);
+      else if (dst == vi_reg(1))
+        dec_idx = static_cast<int>(i);
       else if (dst == LLIL_TEMP(20)) {
         ins.VisitExprs([&](const LowLevelILInstruction& e) {
           if (e.operation == LLIL_REG && e.GetSourceRegister<LLIL_REG>() == LLIL_TEMP(22)) {
@@ -336,7 +337,7 @@ TEST_CASE("ps2-vu MAC/Status/CLIP flags, vf00 flag update, ISW 32-bit zeroing, a
   CHECK(wrote_vf8_x);
 }
 
-TEST_CASE("ps2-vu hardening: temp-free ILW HLIL, VI_BACKUP reset across BAL, and VU0 4KiB wrap") {
+TEST_CASE("ps2-vu: temp-free ILW HLIL, VI_BACKUP reset across BAL, and VU0 4KiB wrap") {
   auto vu = Architecture::GetByName("ps2-vu");
   REQUIRE(vu != nullptr);
 
@@ -347,7 +348,8 @@ TEST_CASE("ps2-vu hardening: temp-free ILW HLIL, VI_BACKUP reset across BAL, and
   const uint32_t isw_v2 = vu_lower_op(0x05, 0x8 /* .x */, 2 /* vi02 */, 0 /* vi00 */, 1);
   const uint32_t e_nop = (1u << 30) | VU_UPPER_NOP;
 
-  auto bv1 = make_vu_view(vu, 0x0, {{ilw_v1, VU_UPPER_NOP}, {iaddiu_v2, VU_UPPER_NOP}, {isw_v2, e_nop}, {VU_LOWER_NOP, VU_UPPER_NOP}});
+  auto bv1 = make_vu_view(
+      vu, 0x0, {{ilw_v1, VU_UPPER_NOP}, {iaddiu_v2, VU_UPPER_NOP}, {isw_v2, e_nop}, {VU_LOWER_NOP, VU_UPPER_NOP}});
   auto f1 = bv1->GetAnalysisFunction(bv1->GetDefaultPlatform(), 0x0);
   REQUIRE(f1 != nullptr);
   const std::string hlil1 = ps2psp::test::dump_hlil(f1);
@@ -357,21 +359,22 @@ TEST_CASE("ps2-vu hardening: temp-free ILW HLIL, VI_BACKUP reset across BAL, and
   //    MUST NOT falsely flag [stale vi01] across a call boundary!
   //    0x00: bal vi15, +3 (target = 0x08 + 24 = 0x20)
   //    0x08: iaddi vi01, vi01, -1 (BAL delay slot!)
-  //    0x10: ibne vi01, vi00, -2 -> 0x08 (wait: +1 -> 0x20)
-  //    0x18: [E] nop | nop (wait: delay slot of ibne)
+  //    0x10: ibne vi01, vi00, +1 -> 0x20
+  //    0x18: nop | nop (delay slot of ibne)
   //    0x20: [E] nop | nop (callee / target)
   //    0x28: nop | nop
   const uint32_t bal_20 = (0x21u << 25) | (15u << 16) | 3u;
   const uint32_t iaddi_m1 = vu_lower_40(0, 1, 1, 0x1F, 0x32);  // iaddi vi01, vi01, -1
   const uint32_t ibne_20 = (0x29u << 25) | (0u << 16) | (1u << 11) | 1u;
-  auto bv2 = make_vu_view(vu, 0x0, {
-      {bal_20, VU_UPPER_NOP},
-      {iaddi_m1, VU_UPPER_NOP},
-      {ibne_20, VU_UPPER_NOP},
-      {VU_LOWER_NOP, VU_UPPER_NOP},
-      {VU_LOWER_NOP, e_nop},
-      {VU_LOWER_NOP, VU_UPPER_NOP},
-  });
+  auto bv2 = make_vu_view(vu, 0x0,
+                          {
+                              {bal_20, VU_UPPER_NOP},
+                              {iaddi_m1, VU_UPPER_NOP},
+                              {ibne_20, VU_UPPER_NOP},
+                              {VU_LOWER_NOP, VU_UPPER_NOP},
+                              {VU_LOWER_NOP, e_nop},
+                              {VU_LOWER_NOP, VU_UPPER_NOP},
+                          });
   auto f2 = bv2->GetAnalysisFunction(bv2->GetDefaultPlatform(), 0x0);
   REQUIRE(f2 != nullptr);
   auto lifted2 = f2->GetLiftedIL();
@@ -386,14 +389,15 @@ TEST_CASE("ps2-vu hardening: temp-free ILW HLIL, VI_BACKUP reset across BAL, and
   CHECK_MSG(!saw_false_vi_backup, "BAL delay-slot vi write must NOT trigger false VI_BACKUP across call return");
 
   // 3) Non-zero VMA BAL link index wraps within 16 KiB micro-memory ((fallthrough & 0x3FFF) >> 3).
-  auto bv3 = make_vu_view(vu, 0x11008000, {
-      {bal_20, VU_UPPER_NOP},
-      {VU_LOWER_NOP, VU_UPPER_NOP},
-      {VU_LOWER_NOP, e_nop},
-      {VU_LOWER_NOP, VU_UPPER_NOP},
-      {VU_LOWER_NOP, e_nop},
-      {VU_LOWER_NOP, VU_UPPER_NOP},
-  });
+  auto bv3 = make_vu_view(vu, 0x11008000,
+                          {
+                              {bal_20, VU_UPPER_NOP},
+                              {VU_LOWER_NOP, VU_UPPER_NOP},
+                              {VU_LOWER_NOP, e_nop},
+                              {VU_LOWER_NOP, VU_UPPER_NOP},
+                              {VU_LOWER_NOP, e_nop},
+                              {VU_LOWER_NOP, VU_UPPER_NOP},
+                          });
   auto f3 = bv3->GetAnalysisFunction(bv3->GetDefaultPlatform(), 0x11008000);
   REQUIRE(f3 != nullptr);
   auto lifted3 = f3->GetLiftedIL();
@@ -409,7 +413,7 @@ TEST_CASE("ps2-vu hardening: temp-free ILW HLIL, VI_BACKUP reset across BAL, and
   CHECK_MSG(saw_wrapped_link, "BAL at 0x11008000 must write wrapped link index 2 (not 0x1002)");
 }
 
-TEST_CASE("VU deep-audit: clean branch HLIL without temp20, VU0 4KiB wrap at VMA 0, SQRT FloatAbs, shared delay slot") {
+TEST_CASE("ps2-vu: clean branch HLIL without temp20, VU0 4KiB wrap at VMA 0, SQRT FloatAbs, shared delay slot") {
   auto vu = Architecture::GetByName("ps2-vu");
   auto vu0_plat = Platform::GetByName("ps2-vu0");
   REQUIRE(vu != nullptr && vu0_plat != nullptr);
@@ -418,12 +422,13 @@ TEST_CASE("VU deep-audit: clean branch HLIL without temp20, VU0 4KiB wrap at VMA
   // 1) Non-clobbering delay slot (`add.x vf01, vf02, vf03 | nop`) after `ibne vi01, vi00, +1` emits ZERO temp20!
   const uint32_t ibne_p1 = (0x29u << 25) | (0u << 16) | (1u << 11) | 1u;  // target = 0x08 + 8 = 0x10
   const uint32_t add_x_123 = (0x8u << 21) | (3u << 16) | (2u << 11) | (1u << 6) | 0x28u;
-  auto bv1 = make_vu_view(vu, 0x0, {
-      {ibne_p1, VU_UPPER_NOP},
-      {VU_LOWER_NOP, add_x_123},
-      {VU_LOWER_NOP, e_nop},
-      {VU_LOWER_NOP, VU_UPPER_NOP},
-  });
+  auto bv1 = make_vu_view(vu, 0x0,
+                          {
+                              {ibne_p1, VU_UPPER_NOP},
+                              {VU_LOWER_NOP, add_x_123},
+                              {VU_LOWER_NOP, e_nop},
+                              {VU_LOWER_NOP, VU_UPPER_NOP},
+                          });
   auto f1 = bv1->GetAnalysisFunction(bv1->GetDefaultPlatform(), 0x0);
   REQUIRE(f1 != nullptr);
   auto lifted1 = f1->GetLiftedIL();
@@ -473,16 +478,17 @@ TEST_CASE("VU deep-audit: clean branch HLIL without temp20, VU0 4KiB wrap at VMA
   //    0x20: [E] nop | nop
   //    0x28: nop | nop
   const uint32_t ibeq_18 = (0x28u << 25) | (0u << 16) | (1u << 11) | 2u;  // 0x08 + 16 = 0x18
-  const uint32_t b_20 = (0x20u << 25) | 1u;                                 // 0x18 + 8 = 0x20
+  const uint32_t b_20 = (0x20u << 25) | 1u;                               // 0x18 + 8 = 0x20
   const uint32_t iaddiu_v2_9 = (0x08u << 25) | (2u << 16) | 9u;
-  auto bv3 = make_vu_view(vu, 0x0, {
-      {ibeq_18, VU_UPPER_NOP},
-      {VU_LOWER_NOP, VU_UPPER_NOP},
-      {b_20, VU_UPPER_NOP},
-      {iaddiu_v2_9, VU_UPPER_NOP},
-      {VU_LOWER_NOP, e_nop},
-      {VU_LOWER_NOP, VU_UPPER_NOP},
-  });
+  auto bv3 = make_vu_view(vu, 0x0,
+                          {
+                              {ibeq_18, VU_UPPER_NOP},
+                              {VU_LOWER_NOP, VU_UPPER_NOP},
+                              {b_20, VU_UPPER_NOP},
+                              {iaddiu_v2_9, VU_UPPER_NOP},
+                              {VU_LOWER_NOP, e_nop},
+                              {VU_LOWER_NOP, VU_UPPER_NOP},
+                          });
   auto f3 = bv3->GetAnalysisFunction(bv3->GetDefaultPlatform(), 0x0);
   REQUIRE(f3 != nullptr);
   bool blk10_includes_delay = false;
@@ -490,4 +496,43 @@ TEST_CASE("VU deep-audit: clean branch HLIL without temp20, VU0 4KiB wrap at VMA
     if (bb->GetStart() == 0x10 && bb->GetEnd() == 0x20) blk10_includes_delay = true;
   }
   CHECK_MSG(blk10_includes_delay, "branch block at 0x10 must include shared delay slot 0x18 (end == 0x20)");
+}
+
+TEST_CASE(
+    "ps2-vu: [E]-halting pure register-output kernel preserves matrix math via __vu_out instead of empty return") {
+  auto vu1_plat = Platform::GetByName("ps2-vu1");
+  REQUIRE(vu1_plat != nullptr);
+  const uint32_t e_nop = (1u << 30) | VU_UPPER_NOP;
+
+  // Classic VU matrix-vector transform kernel (like commercial VU1 skinning/transform subroutines):
+  //   0x00: mulax.xyzw  ACC, vf05, vf01.x | nop
+  //   0x08: madday.xyzw ACC, vf06, vf01.y | nop
+  //   0x10: maddaz.xyzw ACC, vf07, vf01.z | nop
+  //   0x18: [E] maddw.xyzw vf04, vf08, vf01.w | nop
+  //   0x20: nop | nop
+  // Upper encoding:
+  //   SPECIAL2 (fn 0x3C..0x3F): sp2 = ((w >> 4) & 0x7C) | (w & 3)
+  //   mulax:  sp2=0x18 -> (6<<6)|0x3C, dest=0xF, ft=1, fs=5
+  //   madday: sp2=0x09 -> (2<<6)|0x3D, dest=0xF, ft=1, fs=6
+  //   maddaz: sp2=0x0A -> (2<<6)|0x3E, dest=0xF, ft=1, fs=7
+  //   SPECIAL1: maddw fn=0x0B, dest=0xF, ft=1, fs=8, fd=4
+  const uint32_t mulax = (0xFu << 21) | (1u << 16) | (5u << 11) | (6u << 6) | 0x3Cu;
+  const uint32_t madday = (0xFu << 21) | (1u << 16) | (6u << 11) | (2u << 6) | 0x3Du;
+  const uint32_t maddaz = (0xFu << 21) | (1u << 16) | (7u << 11) | (2u << 6) | 0x3Eu;
+  const uint32_t maddw_e = (1u << 30) | (0xFu << 21) | (1u << 16) | (8u << 11) | (4u << 6) | 0x0Bu;
+
+  auto bv = ps2psp::test::make_code_view(vu1_plat, 0x0,
+                                         {VU_LOWER_NOP, mulax, VU_LOWER_NOP, madday, VU_LOWER_NOP, maddaz, VU_LOWER_NOP,
+                                          maddw_e, VU_LOWER_NOP, VU_UPPER_NOP});
+  auto fn = bv->GetAnalysisFunction(vu1_plat, 0x0);
+  REQUIRE(fn != nullptr);
+  const std::string hlil = ps2psp::test::dump_hlil(fn);
+  CHECK_MSG(hlil.find("__vu_out4(") != std::string::npos, "expected __vu_out4 sink in register-output VU kernel:\n"
+                                                              << hlil);
+  CHECK_MSG(hlil.find(" * ") != std::string::npos && hlil.find(" + ") != std::string::npos,
+            "expected matrix multiply arithmetic preserved in HLIL:\n"
+                << hlil);
+  CHECK_MSG(hlil.find("ACC") == std::string::npos, "ACC should fold cleanly into matrix multiply expression:\n"
+                                                       << hlil);
+  (void) e_nop;
 }

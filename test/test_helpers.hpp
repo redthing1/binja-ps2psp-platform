@@ -35,8 +35,8 @@ class SimpleTestView : public BinaryNinja::BinaryView {
   size_t m_ro_size;
 
  public:
-  SimpleTestView(BinaryNinja::BinaryView* parent, BinaryNinja::Ref<BinaryNinja::Platform> plat,
-                 uint64_t code_base, size_t code_size, uint64_t ro_base, size_t ro_size)
+  SimpleTestView(BinaryNinja::BinaryView* parent, BinaryNinja::Ref<BinaryNinja::Platform> plat, uint64_t code_base,
+                 size_t code_size, uint64_t ro_base, size_t ro_size)
       : BinaryView("Ps2PspTestView", parent->GetFile(), parent),
         m_plat(std::move(plat)),
         m_code_base(code_base),
@@ -58,9 +58,10 @@ class SimpleTestView : public BinaryNinja::BinaryView {
   }
 };
 
-inline BinaryNinja::Ref<BinaryNinja::BinaryView> make_code_view(
-    BinaryNinja::Ref<BinaryNinja::Platform> plat, uint64_t base, const std::vector<uint32_t>& words,
-    const std::vector<uint8_t>& rodata = {}, uint64_t ro_base = 0x200000) {
+inline BinaryNinja::Ref<BinaryNinja::BinaryView> make_code_view(BinaryNinja::Ref<BinaryNinja::Platform> plat,
+                                                                uint64_t base, const std::vector<uint32_t>& words,
+                                                                const std::vector<uint8_t>& rodata = {},
+                                                                uint64_t ro_base = 0x200000) {
   auto code = pack_words(words);
   std::vector<uint8_t> backing = code;
   backing.insert(backing.end(), rodata.begin(), rodata.end());
@@ -76,9 +77,10 @@ inline BinaryNinja::Ref<BinaryNinja::BinaryView> make_code_view(
   return bv;
 }
 
-inline BinaryNinja::Ref<BinaryNinja::BinaryView> make_arch_code_view(
-    BinaryNinja::Architecture* arch, uint64_t base, const std::vector<uint32_t>& words,
-    const std::vector<uint8_t>& rodata = {}, uint64_t ro_base = 0x200000) {
+inline BinaryNinja::Ref<BinaryNinja::BinaryView> make_arch_code_view(BinaryNinja::Architecture* arch, uint64_t base,
+                                                                     const std::vector<uint32_t>& words,
+                                                                     const std::vector<uint8_t>& rodata = {},
+                                                                     uint64_t ro_base = 0x200000) {
   BinaryNinja::Ref<BinaryNinja::Platform> plat = new SimpleTestPlatform(arch, arch->GetName() + "-test");
   return make_code_view(plat, base, words, rodata, ro_base);
 }

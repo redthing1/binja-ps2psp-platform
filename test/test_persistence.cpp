@@ -14,6 +14,7 @@ using namespace BinaryNinja;
 using namespace ps2psp::loader;
 using namespace ps2psp::mips;
 using namespace ps2psp::test;
+using ps2psp::rd_u32_le;
 
 namespace {
 
@@ -33,8 +34,13 @@ std::vector<uint8_t> make_simple_elf(uint16_t e_type, uint32_t e_entry, uint32_t
   const uint32_t hdr_sz = 52u + static_cast<uint32_t>(phdrs.size()) * 32u;
   std::vector<uint8_t> out(hdr_sz, 0);
   out.insert(out.end(), payload.begin(), payload.end());
-  out[0] = 0x7F; out[1] = 'E'; out[2] = 'L'; out[3] = 'F';
-  out[4] = 1; out[5] = 1; out[6] = 1;
+  out[0] = 0x7F;
+  out[1] = 'E';
+  out[2] = 'L';
+  out[3] = 'F';
+  out[4] = 1;
+  out[5] = 1;
+  out[6] = 1;
   out[16] = static_cast<uint8_t>(e_type & 0xFFu);
   out[17] = static_cast<uint8_t>(e_type >> 8);
   out[18] = kElfEmMips;
@@ -42,7 +48,9 @@ std::vector<uint8_t> make_simple_elf(uint16_t e_type, uint32_t e_entry, uint32_t
   write_u32_at(out, 24, e_entry);
   write_u32_at(out, 28, 52u);
   write_u32_at(out, 36, e_flags);
-  out[40] = 52; out[42] = 32; out[44] = static_cast<uint8_t>(phdrs.size());
+  out[40] = 52;
+  out[42] = 32;
+  out[44] = static_cast<uint8_t>(phdrs.size());
   for (size_t i = 0; i < phdrs.size(); ++i) {
     const auto& p = phdrs[i];
     const size_t o = 52 + i * 32;
@@ -239,7 +247,8 @@ TEST_CASE(".bndb persistence: PS2 VU preserves VI_BACKUP stale-read lifting and 
     auto fn0 = bv->GetAnalysisFunction(plat, 0x0000);
     REQUIRE(fn0 != nullptr);
     before_disasm = dump_disasm_fn(fn0);
-    CHECK_MSG(before_disasm.find("stale") != std::string::npos, "expected VI_BACKUP stale annotation:\n" << before_disasm);
+    CHECK_MSG(before_disasm.find("stale") != std::string::npos, "expected VI_BACKUP stale annotation:\n"
+                                                                    << before_disasm);
     CHECK(bv->GetAnalysisFunction(plat, 0x0028) != nullptr);
     REQUIRE(bv->CreateDatabase(tmp.string()));
     bv->GetFile()->Close();
@@ -256,7 +265,8 @@ TEST_CASE(".bndb persistence: PS2 VU preserves VI_BACKUP stale-read lifting and 
     bv->UpdateAnalysisAndWait();
     const std::string after_disasm = dump_disasm_fn(fn0);
     CHECK_MSG(after_disasm.find("stale") != std::string::npos,
-              "expected VI_BACKUP stale annotation after .bndb reopen:\n" << after_disasm);
+              "expected VI_BACKUP stale annotation after .bndb reopen:\n"
+                  << after_disasm);
     CHECK(bv->GetAnalysisFunction(plat, 0x0028) != nullptr);
     bv->GetFile()->Close();
   }
@@ -317,7 +327,8 @@ TEST_CASE(".bndb persistence: PSP PRX preserves VFPU prefix folding, relocated b
     bv->UpdateAnalysisAndWait();
     const std::string dis = dump_disasm_fn(fn);
     CHECK_MSG(dis.find("[-x,y,0,1]") != std::string::npos,
-              "expected contextual VFPU prefix disasm after .bndb reopen:\n" << dis);
+              "expected contextual VFPU prefix disasm after .bndb reopen:\n"
+                  << dis);
     bv->GetFile()->Close();
   }
   std::filesystem::remove(tmp, ec);
@@ -383,8 +394,9 @@ TEST_CASE(".bndb persistence: ELF-finalized IOP IRX leaves zero ghost functions 
     }
     uint8_t wb[4] = {};
     REQUIRE(bv->Read(wb, 0x00010008, 4) == 4);
-    CHECK_MSG(rd_u32_le(wb) == 0x2402002Au,
-              "user byte patch in relocated MemoryMap region must survive .bndb reopen, got 0x" << std::hex << rd_u32_le(wb));
+    CHECK_MSG(
+        rd_u32_le(wb) == 0x2402002Au,
+        "user byte patch in relocated MemoryMap region must survive .bndb reopen, got 0x" << std::hex << rd_u32_le(wb));
     bv->GetFile()->Close();
   }
   std::filesystem::remove(tmp, ec);

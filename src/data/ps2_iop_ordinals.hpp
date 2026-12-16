@@ -7,10 +7,10 @@
 namespace ps2psp::data {
 
 struct Ps2IopOrdinalEntry {
-  const char* lib;       // Up to 8-byte IOP library name (null-terminated)
+  const char* lib;  // Up to 8-byte IOP library name (null-terminated)
   uint16_t ordinal;
   const char* name;
-  const char* prototype; // Empty string if only symbol name is known
+  const char* prototype;  // Empty string if only symbol name is known
   bool noreturn;
 };
 

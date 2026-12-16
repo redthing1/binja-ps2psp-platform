@@ -7,6 +7,7 @@
 #include <set>
 
 #include "lowlevelilinstruction.h"
+#include "util.hpp"
 
 using namespace BinaryNinja;
 
@@ -14,17 +15,39 @@ namespace ps2psp::vu {
 
 namespace {
 
-uint32_t read_u32_le(const uint8_t* p) {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
+bool is_vu_sink_op(VuLowerOp op) {
+  return op == VuLowerOp::Sq || op == VuLowerOp::Sqi || op == VuLowerOp::Sqd || op == VuLowerOp::Isw ||
+         op == VuLowerOp::Iswr || op == VuLowerOp::Xgkick || op == VuLowerOp::Bal || op == VuLowerOp::Jalr;
 }
 
-bool is_mac_read(VuLowerOp op) {
-  return op == VuLowerOp::Fmeq || op == VuLowerOp::Fmand || op == VuLowerOp::Fmor;
-}
-
-bool is_status_op(VuLowerOp op) {
-  return op == VuLowerOp::Fseq || op == VuLowerOp::Fsand || op == VuLowerOp::Fsor || op == VuLowerOp::Fsset;
+void fill_vu_branch_info(const VuPacket& pkt, uint64_t addr, uint64_t mem_mask, InstructionInfo& info) {
+  info.length = 8;
+  switch (pkt.effective_branch) {
+    case VuBranchKind::Unconditional:
+      info.AddBranch(UnconditionalBranch, pkt.effective_target);
+      break;
+    case VuBranchKind::Call:
+      info.AddBranch(CallDestination, pkt.effective_target);
+      break;
+    case VuBranchKind::Return:
+      info.AddBranch(FunctionReturn);
+      break;
+    case VuBranchKind::IndirectJump:
+      info.AddBranch(IndirectBranch);
+      break;
+    case VuBranchKind::IndirectCall:
+      break;
+    case VuBranchKind::Conditional: {
+      const uint64_t ft = (addr & ~mem_mask) | ((addr + 16) & mem_mask);
+      info.AddBranch(TrueBranch, pkt.effective_target);
+      info.AddBranch(FalseBranch, ft);
+      break;
+    }
+    case VuBranchKind::None:
+      break;
+  }
+  // Set delaySlots after AddBranch (AddBranch defaults delaySlot=0 and overwrites info.delaySlots).
+  info.delaySlots = pkt.has_delay_slot ? 1 : 0;
 }
 
 uint32_t resolve_vu_mem_mask(BinaryView* view, Platform* platform, uint64_t fallback_addr) {
@@ -49,13 +72,40 @@ void scan_block_for_vu_context(uint64_t start, const uint8_t* bytes, size_t len,
   for (size_t off = 0; off + 8 <= len; off += 8) {
     const uint64_t addr = start + off;
     VuPacket pkt;
-    if (!decode_vu_packet(read_u32_le(bytes + off), read_u32_le(bytes + off + 4), addr, pkt, ctx.mem_mask)) {
+    if (!decode_vu_packet(rd_u32_le(bytes + off), rd_u32_le(bytes + off + 4), addr, pkt, ctx.mem_mask)) {
       prev_vi_backup = 0;
       next_is_branch_delay = false;
       continue;
     }
-    if (is_mac_read(pkt.lower.op)) ctx.uses_mac_flags = true;
-    if (is_status_op(pkt.lower.op)) ctx.uses_status_flags = true;
+    if (vu_lower_reads_mac(pkt.lower.op)) ctx.uses_mac_flags = true;
+    if (vu_lower_reads_status(pkt.lower.op)) ctx.uses_status_flags = true;
+    if (!pkt.upper.i_bit && is_vu_sink_op(pkt.lower.op)) ctx.has_sink = true;
+
+    // Track unconsumed terminal register writes for pure register-output [E]-halting kernels.
+    if (!ctx.has_sink) {
+      for (uint8_t r = 1; r < 32; ++r) {
+        if (ctx.halt_out_vf[r] != 0) {
+          const uint8_t rm =
+              vu_upper_read_vf_mask(pkt.upper, r) | (pkt.upper.i_bit ? 0u : vu_lower_read_vf_mask(pkt.lower, r));
+          ctx.halt_out_vf[r] = static_cast<uint8_t>(ctx.halt_out_vf[r] & ~rm);
+        }
+      }
+      if (!pkt.upper.i_bit) {
+        ctx.halt_out_vi = static_cast<uint16_t>(ctx.halt_out_vi & ~vu_lower_read_vi_mask(pkt.lower));
+      }
+      uint8_t u_vf = 0, l_vf = 0;
+      if (vu_upper_writes_vf(pkt.upper, u_vf)) {
+        const uint8_t wm = (pkt.upper.op == VuUpperOp::Opmsub) ? 0xEu : pkt.upper.dest;
+        ctx.halt_out_vf[u_vf] |= wm;
+      }
+      if (!pkt.upper.i_bit && vu_lower_writes_vf(pkt.lower, l_vf)) {
+        ctx.halt_out_vf[l_vf] |= pkt.lower.dest;
+      }
+      if (!pkt.upper.i_bit) {
+        const uint8_t wvi = vu_lower_vi_backup_reg(pkt.lower);
+        if (wvi != 0) ctx.halt_out_vi |= static_cast<uint16_t>(1u << wvi);
+      }
+    }
 
     // VI_BACKUP 1-cycle hazard: if previous packet wrote viK via a VI_BACKUP op and this packet is a
     // conditional branch testing viK, hardware reads viK's pre-cycle-(T-1) value!
@@ -146,50 +196,89 @@ std::string VuArchitecture::GetRegisterName(uint32_t reg) {
     return buf;
   }
   switch (reg) {
-    case VU_REG_I: return "I";
-    case VU_REG_Q: return "Q";
-    case VU_REG_P: return "P";
-    case VU_REG_R: return "R";
-    case VU_REG_STATUS: return "status";
-    case VU_REG_MAC: return "mac";
-    case VU_REG_CLIP: return "clip";
-    case VU_REG_TOP: return "top";
-    case VU_REG_ITOP: return "itop";
-    case VU_REG_DATA_BASE: return "vu_data_base";
-    case VU_REG_SP: return "vu_sp";
-    default: return "";
+    case VU_REG_I:
+      return "I";
+    case VU_REG_Q:
+      return "Q";
+    case VU_REG_P:
+      return "P";
+    case VU_REG_R:
+      return "R";
+    case VU_REG_STATUS:
+      return "status";
+    case VU_REG_MAC:
+      return "mac";
+    case VU_REG_CLIP:
+      return "clip";
+    case VU_REG_TOP:
+      return "top";
+    case VU_REG_ITOP:
+      return "itop";
+    case VU_REG_DATA_BASE:
+      return "vu_data_base";
+    case VU_REG_SP:
+      return "vu_sp";
+    default:
+      return "";
   }
 }
 
 std::vector<uint32_t> VuArchitecture::GetAllIntrinsics() {
   std::vector<uint32_t> out;
-  for (uint32_t i = VU_INTRIN_MIN; i <= VU_INTRIN_EEXP; ++i) out.push_back(i);
+  for (uint32_t i = VU_INTRIN_MIN; i <= VU_INTRIN_HALT_VI; ++i) out.push_back(i);
   return out;
 }
 
 std::string VuArchitecture::GetIntrinsicName(uint32_t intrinsic) {
   switch (intrinsic) {
-    case VU_INTRIN_MIN: return "__vu_min";
-    case VU_INTRIN_MAX: return "__vu_max";
-    case VU_INTRIN_CLIPW: return "__vu_clipw";
-    case VU_INTRIN_UPDATE_MAC: return "__vu_mac_flags";
-    case VU_INTRIN_UPDATE_STATUS: return "__vu_status_flags";
-    case VU_INTRIN_UPDATE_DIV_STATUS: return "__vu_div_status_flags";
-    case VU_INTRIN_RNEXT: return "__vu_rnext";
-    case VU_INTRIN_RINIT: return "__vu_rinit";
-    case VU_INTRIN_RXOR: return "__vu_rxor";
-    case VU_INTRIN_XGKICK: return "__vu_xgkick";
-    case VU_INTRIN_WAITQ: return "__vu_waitq";
-    case VU_INTRIN_WAITP: return "__vu_waitp";
-    case VU_INTRIN_ESIN: return "__vu_esin";
-    case VU_INTRIN_EATAN: return "__vu_eatan";
-    case VU_INTRIN_EEXP: return "__vu_eexp";
-    default: return "";
+    case VU_INTRIN_MIN:
+      return "__vu_min";
+    case VU_INTRIN_MAX:
+      return "__vu_max";
+    case VU_INTRIN_CLIPW:
+      return "__vu_clipw";
+    case VU_INTRIN_UPDATE_MAC:
+      return "__vu_mac_flags";
+    case VU_INTRIN_UPDATE_STATUS:
+      return "__vu_status_flags";
+    case VU_INTRIN_UPDATE_DIV_STATUS:
+      return "__vu_div_status_flags";
+    case VU_INTRIN_RNEXT:
+      return "__vu_rnext";
+    case VU_INTRIN_RINIT:
+      return "__vu_rinit";
+    case VU_INTRIN_RXOR:
+      return "__vu_rxor";
+    case VU_INTRIN_XGKICK:
+      return "__vu_xgkick";
+    case VU_INTRIN_WAITQ:
+      return "__vu_waitq";
+    case VU_INTRIN_WAITP:
+      return "__vu_waitp";
+    case VU_INTRIN_ESIN:
+      return "__vu_esin";
+    case VU_INTRIN_EATAN:
+      return "__vu_eatan";
+    case VU_INTRIN_EEXP:
+      return "__vu_eexp";
+    case VU_INTRIN_HALT_VF1:
+      return "__vu_out1";
+    case VU_INTRIN_HALT_VF2:
+      return "__vu_out2";
+    case VU_INTRIN_HALT_VF3:
+      return "__vu_out3";
+    case VU_INTRIN_HALT_VF4:
+      return "__vu_out4";
+    case VU_INTRIN_HALT_VI:
+      return "__vu_out_vi";
+    default:
+      return "";
   }
 }
 
 BNIntrinsicClass VuArchitecture::GetIntrinsicClass(uint32_t intrinsic) {
-  if (intrinsic == VU_INTRIN_XGKICK || intrinsic == VU_INTRIN_WAITQ || intrinsic == VU_INTRIN_WAITP) {
+  if (intrinsic == VU_INTRIN_XGKICK || intrinsic == VU_INTRIN_WAITQ || intrinsic == VU_INTRIN_WAITP ||
+      (intrinsic >= VU_INTRIN_HALT_VF1 && intrinsic <= VU_INTRIN_HALT_VI)) {
     return MemoryIntrinsicClass;
   }
   return GeneralIntrinsicClass;
@@ -222,6 +311,16 @@ std::vector<NameAndType> VuArchitecture::GetIntrinsicInputs(uint32_t intrinsic) 
     case VU_INTRIN_EATAN:
     case VU_INTRIN_EEXP:
       return {{"x", f32}};
+    case VU_INTRIN_HALT_VF1:
+      return {{"v0", f32}};
+    case VU_INTRIN_HALT_VF2:
+      return {{"v0", f32}, {"v1", f32}};
+    case VU_INTRIN_HALT_VF3:
+      return {{"v0", f32}, {"v1", f32}, {"v2", f32}};
+    case VU_INTRIN_HALT_VF4:
+      return {{"x", f32}, {"y", f32}, {"z", f32}, {"w", f32}};
+    case VU_INTRIN_HALT_VI:
+      return {{"v", u16}};
     default:
       return {};
   }
@@ -255,37 +354,8 @@ std::vector<Confidence<Ref<Type>>> VuArchitecture::GetIntrinsicOutputs(uint32_t 
 bool VuArchitecture::GetInstructionInfo(const uint8_t* data, uint64_t addr, size_t maxLen, InstructionInfo& result) {
   if (maxLen < 8) return false;
   VuPacket pkt;
-  if (!decode_vu_packet(read_u32_le(data), read_u32_le(data + 4), addr, pkt)) return false;
-
-  result.length = 8;
-  switch (pkt.effective_branch) {
-    case VuBranchKind::Unconditional:
-      result.AddBranch(UnconditionalBranch, pkt.effective_target);
-      break;
-    case VuBranchKind::Call:
-      result.AddBranch(CallDestination, pkt.effective_target);
-      break;
-    case VuBranchKind::Return:
-      result.AddBranch(FunctionReturn);
-      break;
-    case VuBranchKind::IndirectJump:
-      result.AddBranch(IndirectBranch);
-      break;
-    case VuBranchKind::IndirectCall:
-      // Indirect call falls through after delay slot (addr + 16), same as MIPS jalr.
-      break;
-    case VuBranchKind::Conditional: {
-      const uint64_t mask = vu_mem_mask(addr);
-      const uint64_t ft = (addr & ~mask) | ((addr + 16) & mask);
-      result.AddBranch(TrueBranch, pkt.effective_target);
-      result.AddBranch(FalseBranch, ft);
-      break;
-    }
-    case VuBranchKind::None:
-      break;
-  }
-  // Set delaySlots AFTER AddBranch (AddBranch defaults delaySlot=0 and overwrites result.delaySlots!).
-  result.delaySlots = pkt.has_delay_slot ? 1 : 0;
+  if (!decode_vu_packet(rd_u32_le(data), rd_u32_le(data + 4), addr, pkt)) return false;
+  fill_vu_branch_info(pkt, addr, vu_mem_mask(addr), result);
   return true;
 }
 
@@ -294,11 +364,11 @@ bool VuArchitecture::GetInstructionText(const uint8_t* data, uint64_t addr, size
   return GetInstructionTextWithContext(data, addr, len, nullptr, result);
 }
 
-bool VuArchitecture::GetInstructionTextWithContext(const uint8_t* data, uint64_t addr, size_t& len,
-                                                   VuFnCtx* context, std::vector<InstructionTextToken>& result) {
+bool VuArchitecture::GetInstructionTextWithContext(const uint8_t* data, uint64_t addr, size_t& len, VuFnCtx* context,
+                                                   std::vector<InstructionTextToken>& result) {
   if (len < 8) return false;
   VuPacket pkt;
-  if (!decode_vu_packet(read_u32_le(data), read_u32_le(data + 4), addr, pkt, context ? context->mem_mask : 0)) {
+  if (!decode_vu_packet(rd_u32_le(data), rd_u32_le(data + 4), addr, pkt, context ? context->mem_mask : 0)) {
     return false;
   }
   len = 8;
@@ -306,11 +376,10 @@ bool VuArchitecture::GetInstructionTextWithContext(const uint8_t* data, uint64_t
   return true;
 }
 
-bool VuArchitecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len,
-                                              LowLevelILFunction& il) {
+bool VuArchitecture::GetInstructionLowLevelIL(const uint8_t* data, uint64_t addr, size_t& len, LowLevelILFunction& il) {
   if (len < 8) return false;
   VuPacket pkt;
-  if (!decode_vu_packet(read_u32_le(data), read_u32_le(data + 4), addr, pkt)) return false;
+  if (!decode_vu_packet(rd_u32_le(data), rd_u32_le(data + 4), addr, pkt)) return false;
   len = 8;
   return lift_vu_packet(pkt, nullptr, il);
 }
@@ -411,37 +480,12 @@ void VuArchitecture::AnalyzeBasicBlocks(Function* function, BasicBlockAnalysisCo
       }
 
       VuPacket pkt;
-      if (!decode_vu_packet(read_u32_le(opcode), read_u32_le(opcode + 4), loc.address, pkt, unitMemMask)) {
+      if (!decode_vu_packet(rd_u32_le(opcode), rd_u32_le(opcode + 4), loc.address, pkt, unitMemMask)) {
         block->SetHasInvalidInstructions(true);
         break;
       }
       InstructionInfo info;
-      info.length = 8;
-      switch (pkt.effective_branch) {
-        case VuBranchKind::Unconditional:
-          info.AddBranch(UnconditionalBranch, pkt.effective_target);
-          break;
-        case VuBranchKind::Call:
-          info.AddBranch(CallDestination, pkt.effective_target);
-          break;
-        case VuBranchKind::Return:
-          info.AddBranch(FunctionReturn);
-          break;
-        case VuBranchKind::IndirectJump:
-          info.AddBranch(IndirectBranch);
-          break;
-        case VuBranchKind::IndirectCall:
-          break;
-        case VuBranchKind::Conditional: {
-          const uint64_t ft = (loc.address & ~unitMemMask) | ((loc.address + 16) & unitMemMask);
-          info.AddBranch(TrueBranch, pkt.effective_target);
-          info.AddBranch(FalseBranch, ft);
-          break;
-        }
-        case VuBranchKind::None:
-          break;
-      }
-      info.delaySlots = pkt.has_delay_slot ? 1 : 0;
+      fill_vu_branch_info(pkt, loc.address, unitMemMask, info);
 
       bool endsBlock = false;
       if (!delaySlotCount) {
@@ -568,7 +612,7 @@ bool VuArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifterCo
       }
 
       VuPacket pkt;
-      if (!decode_vu_packet(read_u32_le(blkBytes + off), read_u32_le(blkBytes + off + 4), addr, pkt,
+      if (!decode_vu_packet(rd_u32_le(blkBytes + off), rd_u32_le(blkBytes + off + 4), addr, pkt,
                             fnCtx ? fnCtx->mem_mask : 0)) {
         function->AddInstruction(function->AddExpr(LLIL_UNDEF, 0, 0));
         break;
@@ -580,8 +624,8 @@ bool VuArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifterCo
         const VuPacket* delayPtr = nullptr;
         const uint64_t delayAddr = addr + 8;
         if (delayAddr + 8 <= blkEnd && off + 16 <= blkBytesLen) {
-          if (decode_vu_packet(read_u32_le(blkBytes + off + 8), read_u32_le(blkBytes + off + 12), delayAddr,
-                               delayPkt, fnCtx ? fnCtx->mem_mask : 0)) {
+          if (decode_vu_packet(rd_u32_le(blkBytes + off + 8), rd_u32_le(blkBytes + off + 12), delayAddr, delayPkt,
+                               fnCtx ? fnCtx->mem_mask : 0)) {
             delayPtr = &delayPkt;
           }
           groupLen = 16;

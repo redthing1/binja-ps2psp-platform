@@ -382,6 +382,83 @@ void prune_unmapped_auto_artifacts(BinaryView* view) {
   }
 }
 
+uint64_t rebase_from_segs(const std::vector<LoadedSeg>& segs, uint32_t orig_v) {
+  if (segs.empty()) return orig_v;
+  for (const auto& ls : segs) {
+    if (orig_v >= ls.orig_vaddr && orig_v < static_cast<uint64_t>(ls.orig_vaddr) + ls.memsz) {
+      return static_cast<uint64_t>(ls.mapped_vaddr) + (orig_v - ls.orig_vaddr);
+    }
+  }
+  for (const auto& ls : segs) {
+    if (orig_v == static_cast<uint64_t>(ls.orig_vaddr) + ls.memsz) {
+      return static_cast<uint64_t>(ls.mapped_vaddr) + ls.memsz;
+    }
+  }
+  const uint32_t primary_rebase = segs[0].mapped_vaddr - segs[0].orig_vaddr;
+  return static_cast<uint64_t>(orig_v) + primary_rebase;
+}
+
+std::vector<LoadedSeg> build_loaded_segments(BinaryView* raw, const Elf32Image& elf, bool relocate, uint32_t reloc_base,
+                                             bool copy_data) {
+  std::vector<LoadedSeg> segs;
+  const uint64_t raw_len = raw->GetLength();
+  uint32_t primary_rebase = 0;
+  uint64_t next_vaddr = reloc_base;
+
+  for (size_t pi = 0; pi < elf.phdrs.size(); ++pi) {
+    const auto& ph = elf.phdrs[pi];
+    if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
+    LoadedSeg ls;
+    ls.phdr_index = pi;
+    ls.orig_vaddr = ph.p_vaddr;
+    if (relocate) {
+      const uint32_t align =
+          (ph.p_align > 1 && ph.p_align <= 0x100000u && (ph.p_align & (ph.p_align - 1u)) == 0) ? ph.p_align : 16u;
+      if (segs.empty()) {
+        const uint32_t base = (reloc_base != 0) ? reloc_base : ((ph.p_vaddr == 0) ? 0x00010000u : ph.p_vaddr);
+        const uint64_t mapped = (reloc_base != 0) ? (static_cast<uint64_t>(reloc_base) + ph.p_vaddr) : base;
+        if (mapped + ph.p_memsz > 0x100000000ull) continue;
+        ls.mapped_vaddr = static_cast<uint32_t>(mapped);
+        primary_rebase = ls.mapped_vaddr - ph.p_vaddr;
+        next_vaddr = mapped + ph.p_memsz;
+      } else {
+        const uint64_t cand = static_cast<uint64_t>(ph.p_vaddr) + primary_rebase;
+        const uint64_t aligned_next = (next_vaddr + (align - 1u)) & ~static_cast<uint64_t>(align - 1u);
+        const uint64_t mapped = (cand >= next_vaddr) ? cand : aligned_next;
+        if (mapped + ph.p_memsz > 0x100000000ull) continue;
+        ls.mapped_vaddr = static_cast<uint32_t>(mapped);
+        next_vaddr = mapped + ph.p_memsz;
+      }
+    } else {
+      ls.mapped_vaddr = ph.p_vaddr;
+    }
+
+    const uint64_t eff_filesz = std::min<uint64_t>(std::min<uint64_t>(ph.p_filesz, ph.p_memsz),
+                                                   ph.p_offset < raw_len ? (raw_len - ph.p_offset) : 0u);
+    ls.filesz = static_cast<uint32_t>(eff_filesz);
+    ls.memsz = ph.p_memsz;
+    if (copy_data && eff_filesz > 0) {
+      DataBuffer fbuf = raw->ReadBuffer(ph.p_offset, eff_filesz);
+      ls.data.assign(static_cast<const uint8_t*>(fbuf.GetData()),
+                     static_cast<const uint8_t*>(fbuf.GetData()) + fbuf.GetLength());
+      if (ls.data.size() < eff_filesz) ls.data.resize(static_cast<size_t>(eff_filesz), 0);
+    }
+    segs.push_back(std::move(ls));
+  }
+  return segs;
+}
+
+void import_typelib_types(BinaryView* view, Platform* plat, const char* lib_name) {
+  if (!view || !plat || !lib_name) return;
+  auto libs = plat->GetTypeLibrariesByName(lib_name);
+  if (libs.empty() || !libs[0]) return;
+  for (const auto& [qn, ty] : libs[0]->GetNamedTypes()) {
+    if (ty && !view->GetTypeByName(qn)) {
+      view->DefineType(Type::GenerateAutoTypeId("ps2psp", qn), qn, ty);
+    }
+  }
+}
+
 void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf,
                         const std::function<uint64_t(uint32_t)>& rebase_fn,
                         const std::vector<AddrRange>& non_code_ranges) {
@@ -414,9 +491,7 @@ void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf,
 void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf, uint64_t rebase,
                         const std::vector<AddrRange>& non_code_ranges) {
   import_elf_symbols(
-      view, plat, elf,
-      [rebase](uint32_t v) -> uint64_t { return static_cast<uint64_t>(v) + rebase; },
-      non_code_ranges);
+      view, plat, elf, [rebase](uint32_t v) -> uint64_t { return static_cast<uint64_t>(v) + rebase; }, non_code_ranges);
 }
 
 }  // namespace ps2psp::loader

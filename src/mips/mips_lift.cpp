@@ -1,15 +1,12 @@
-#include "mips/mips_context.hpp"
 #include "lowlevelilinstruction.h"
-
-#include <cstring>
+#include "mips/mips_context.hpp"
+#include "util.hpp"
 
 using namespace BinaryNinja;
 
 namespace ps2psp::mips {
 
 namespace {
-
-inline uint64_t sext64(int32_t v) { return static_cast<uint64_t>(static_cast<int64_t>(v)); }
 
 inline ExprId read_gpr(LowLevelILFunction& il, size_t w, uint32_t r) {
   if (r == REG_ZERO) return il.Const(w, 0);
@@ -83,93 +80,6 @@ inline void write_load_gpr32_sext(LowLevelILFunction& il, size_t w, uint32_t rt,
   write_gpr32_sext(il, w, rt, val32);
 }
 
-bool delay_may_write_gpr(const MipsInsn& d, uint32_t r) {
-  if (r == REG_ZERO || d.op == MipsOp::Nop) return false;
-  switch (d.op) {
-    case MipsOp::Sb:
-    case MipsOp::Sh:
-    case MipsOp::Sw:
-    case MipsOp::Sd:
-    case MipsOp::Sq:
-    case MipsOp::Swl:
-    case MipsOp::Swr:
-    case MipsOp::Sdl:
-    case MipsOp::Sdr:
-    case MipsOp::Swc1:
-    case MipsOp::Lwc1:
-    case MipsOp::Sqc2:
-    case MipsOp::Lqc2:
-    case MipsOp::Cache:
-    case MipsOp::Pref:
-    case MipsOp::Sync:
-    case MipsOp::Mthi:
-    case MipsOp::Mtlo:
-    case MipsOp::Mtsa:
-    case MipsOp::Mtsab:
-    case MipsOp::Mtsah:
-    case MipsOp::Mtc0:
-    case MipsOp::Ctc0:
-    case MipsOp::Mtdr:
-    case MipsOp::Mtc1:
-    case MipsOp::Ctc1:
-    case MipsOp::Mtic:
-    case MipsOp::Wrpgpr:
-    case MipsOp::Div:
-    case MipsOp::Divu:
-    case MipsOp::Madd:
-    case MipsOp::Maddu:
-    case MipsOp::Msub:
-    case MipsOp::Msubu:
-    case MipsOp::MmiDiv1:
-    case MipsOp::MmiDivu1:
-    case MipsOp::MmiMthi1:
-    case MipsOp::MmiMtlo1:
-    case MipsOp::Pmthl:
-    case MipsOp::Qmtc2:
-    case MipsOp::Ctc2:
-    case MipsOp::Vcallms:
-    case MipsOp::Vcallmsr:
-    case MipsOp::Vnop:
-    case MipsOp::AddS:
-    case MipsOp::SubS:
-    case MipsOp::MulS:
-    case MipsOp::DivS:
-    case MipsOp::SqrtS:
-    case MipsOp::AbsS:
-    case MipsOp::MovS:
-    case MipsOp::NegS:
-    case MipsOp::RsqrtS:
-    case MipsOp::AddaS:
-    case MipsOp::SubaS:
-    case MipsOp::MulaS:
-    case MipsOp::MaddS:
-    case MipsOp::MsubS:
-    case MipsOp::MaddaS:
-    case MipsOp::MsubaS:
-    case MipsOp::MaxS:
-    case MipsOp::MinS:
-    case MipsOp::CvtWS:
-    case MipsOp::RoundWS:
-    case MipsOp::TruncWS:
-    case MipsOp::CeilWS:
-    case MipsOp::FloorWS:
-    case MipsOp::CvtSW:
-    case MipsOp::CmpS:
-      return false;
-    case MipsOp::VfpuOp:
-      // Only mfv / mfvc write a GPR (rt).
-      return d.rt == r;
-    default:
-      if (d.op >= MipsOp::Vadd && d.op <= MipsOp::Vrxor) return false;
-      if (d.rd == r || d.rt == r) return true;
-      if (r == REG_RA && (d.branch_kind == BranchKind::Call || d.branch_kind == BranchKind::ConditionalCall ||
-                          d.branch_kind == BranchKind::IndirectCall)) {
-        return true;
-      }
-      return false;
-  }
-}
-
 bool delay_clobbers_branch_cond(const MipsInsn& br, const MipsInsn* delay) {
   if (!delay || delay->op == MipsOp::Nop) return false;
   if (delay->op == MipsOp::Invalid) return true;
@@ -178,7 +88,7 @@ bool delay_clobbers_branch_cond(const MipsInsn& br, const MipsInsn* delay) {
     case MipsOp::Beql:
     case MipsOp::Bne:
     case MipsOp::Bnel:
-      return delay_may_write_gpr(*delay, br.rs) || delay_may_write_gpr(*delay, br.rt);
+      return mips_writes_gpr(*delay, br.rs) || mips_writes_gpr(*delay, br.rt);
     case MipsOp::Blez:
     case MipsOp::Blezl:
     case MipsOp::Bgtz:
@@ -191,7 +101,7 @@ bool delay_clobbers_branch_cond(const MipsInsn& br, const MipsInsn* delay) {
     case MipsOp::Bltzall:
     case MipsOp::Bgezal:
     case MipsOp::Bgezall:
-      return delay_may_write_gpr(*delay, br.rs);
+      return mips_writes_gpr(*delay, br.rs);
     case MipsOp::Bc0f:
     case MipsOp::Bc0fl:
     case MipsOp::Bc0t:
@@ -276,26 +186,6 @@ ExprId branch_cond_expr(MipsProfile profile, const MipsInsn& insn, LowLevelILFun
   }
 }
 
-BNLowLevelILLabel* safe_label_for_addr(LowLevelILFunction& il, uint64_t target) {
-  Ref<Architecture> arch = il.GetArchitecture();
-  return arch ? il.GetLabelForAddress(arch, target) : nullptr;
-}
-
-void safe_set_cur_addr(LowLevelILFunction& il, uint64_t addr) {
-  if (Ref<Architecture> arch = il.GetArchitecture()) {
-    il.SetCurrentAddress(arch, addr);
-  }
-}
-
-void emit_jump_to_target(LowLevelILFunction& il, uint64_t target) {
-  BNLowLevelILLabel* lbl = safe_label_for_addr(il, target);
-  if (lbl) {
-    il.AddInstruction(il.Goto(*lbl));
-  } else {
-    il.AddInstruction(il.Jump(il.ConstPointer(4, target)));
-  }
-}
-
 void emit_fpu_cmp(uint8_t cond, uint8_t fs, uint8_t ft, LowLevelILFunction& il) {
   auto a = [&]() { return read_fpr(il, fs); };
   auto b = [&]() { return read_fpr(il, ft); };
@@ -349,22 +239,22 @@ void lift_fused_mem(size_t w, const FusedMemPair& pair, LowLevelILFunction& il) 
       break;
     case FusedMemKind::Load128Q:
     case FusedMemKind::Store128Q:
-      // Handled in Phase 3 VFPU lifter
+      // Handled in the VFPU lifter
       il.AddInstruction(il.Nop());
       break;
   }
 }
 
 void lift_unaligned_partial(size_t w, const MipsInsn& insn, LowLevelILFunction& il) {
-  // Clean standalone fallback when LWL/LWR/SWL/SWR/LDL/LDR/SDL/SDR is not part of a fused pair.
-  const bool is_load = (insn.op == MipsOp::Lwl || insn.op == MipsOp::Lwr ||
-                        insn.op == MipsOp::Ldl || insn.op == MipsOp::Ldr);
+  // Standalone fallback when LWL/LWR/SWL/SWR/LDL/LDR/SDL/SDR is not part of a fused pair.
+  const bool is_load =
+      (insn.op == MipsOp::Lwl || insn.op == MipsOp::Lwr || insn.op == MipsOp::Ldl || insn.op == MipsOp::Ldr);
   if (is_load && insn.rt == REG_ZERO) {
     il.AddInstruction(il.Nop());
     return;
   }
-  const bool is_64 = (insn.op == MipsOp::Ldl || insn.op == MipsOp::Ldr ||
-                      insn.op == MipsOp::Sdl || insn.op == MipsOp::Sdr);
+  const bool is_64 =
+      (insn.op == MipsOp::Ldl || insn.op == MipsOp::Ldr || insn.op == MipsOp::Sdl || insn.op == MipsOp::Sdr);
   const size_t sz = is_64 ? 8 : 4;
   const uint64_t align_mask = is_64 ? ~7ULL : ~3ULL;
   const uint64_t byte_mask = is_64 ? 7ULL : 3ULL;
@@ -373,30 +263,37 @@ void lift_unaligned_partial(size_t w, const MipsInsn& insn, LowLevelILFunction& 
   const uint32_t aligned = LLIL_TEMP(3);
   const uint32_t sh = LLIL_TEMP(4);
   const uint32_t mem_tmp = LLIL_TEMP(5);
-  il.AddInstruction(il.SetRegister(w, ea, mem_addr(il, w, insn.rs, insn.simm)));
-  il.AddInstruction(il.SetRegister(w, aligned, il.And(w, il.Register(w, ea), il.Const(w, align_mask))));
+  // Keep temp width matching mem_addr()'s actual expression width (8B only for $sp/$gp on R5900, 4B otherwise).
+  const size_t aw = (w == 8 && (insn.rs == REG_SP || insn.rs == REG_GP)) ? 8 : 4;
+  auto ea_low4 = [&]() -> ExprId { return (aw == 4) ? il.Register(4, ea) : il.LowPart(4, il.Register(8, ea)); };
+  il.AddInstruction(il.SetRegister(aw, ea, mem_addr(il, w, insn.rs, insn.simm)));
+  il.AddInstruction(il.SetRegister(aw, aligned, il.And(aw, il.Register(aw, ea), il.Const(aw, align_mask))));
 
   if (insn.op == MipsOp::Lwl || insn.op == MipsOp::Ldl) {
-    // LE LWL/LDL: merges bytes from aligned word into high bytes of rt.
-    il.AddInstruction(il.SetRegister(
-        4, sh, il.ShiftLeft(4, il.Sub(4, il.Const(4, byte_mask), il.And(4, il.LowPart(4, il.Register(w, ea)), il.Const(4, byte_mask))), il.Const(4, 3))));
-    ExprId memv = il.Load(sz, il.Register(w, aligned));
+    il.AddInstruction(
+        il.SetRegister(4, sh,
+                       il.ShiftLeft(4, il.Sub(4, il.Const(4, byte_mask), il.And(4, ea_low4(), il.Const(4, byte_mask))),
+                                    il.Const(4, 3))));
+    ExprId memv = il.Load(sz, il.Register(aw, aligned));
     ExprId keep_mask = il.Sub(sz, il.ShiftLeft(sz, il.Const(sz, 1), il.Register(4, sh)), il.Const(sz, 1));
     ExprId cur = (sz == 4) ? read_gpr32(il, w, insn.rt) : read_gpr(il, w, insn.rt);
     ExprId merged = il.Or(sz, il.And(sz, cur, keep_mask), il.ShiftLeft(sz, memv, il.Register(4, sh)));
-    if (sz == 4) write_gpr32_sext(il, w, insn.rt, merged);
-    else write_gpr(il, w, insn.rt, merged);
+    if (sz == 4)
+      write_gpr32_sext(il, w, insn.rt, merged);
+    else
+      write_gpr(il, w, insn.rt, merged);
   } else if (insn.op == MipsOp::Lwr || insn.op == MipsOp::Ldr) {
-    // LE LWR/LDR: merges bytes from aligned word into low bytes of rt.
+    il.AddInstruction(
+        il.SetRegister(4, sh, il.ShiftLeft(4, il.And(4, ea_low4(), il.Const(4, byte_mask)), il.Const(4, 3))));
     il.AddInstruction(il.SetRegister(
-        4, sh, il.ShiftLeft(4, il.And(4, il.LowPart(4, il.Register(w, ea)), il.Const(4, byte_mask)), il.Const(4, 3))));
-    il.AddInstruction(il.SetRegister(
-        sz, mem_tmp, il.LogicalShiftRight(sz, il.Load(sz, il.Register(w, aligned)), il.Register(4, sh))));
+        sz, mem_tmp, il.LogicalShiftRight(sz, il.Load(sz, il.Register(aw, aligned)), il.Register(4, sh))));
     LowLevelILLabel full_lbl, partial_lbl, done_lbl;
     il.AddInstruction(il.If(il.CompareEqual(4, il.Register(4, sh), il.Const(4, 0)), full_lbl, partial_lbl));
     il.MarkLabel(full_lbl);
-    if (sz == 4) write_gpr32_sext(il, w, insn.rt, il.Register(4, mem_tmp));
-    else write_gpr(il, w, insn.rt, il.Register(8, mem_tmp));
+    if (sz == 4)
+      write_gpr32_sext(il, w, insn.rt, il.Register(4, mem_tmp));
+    else
+      write_gpr(il, w, insn.rt, il.Register(8, mem_tmp));
     il.AddInstruction(il.Goto(done_lbl));
     il.MarkLabel(partial_lbl);
     ExprId high_shift = il.Sub(4, il.Const(4, sz * 8), il.Register(4, sh));
@@ -404,11 +301,10 @@ void lift_unaligned_partial(size_t w, const MipsInsn& insn, LowLevelILFunction& 
     ExprId keep_mask = il.ShiftLeft(sz, il.Const(sz, all_ones), high_shift);
     ExprId merged = il.Or(sz, il.And(sz, cur, keep_mask), il.Register(sz, mem_tmp));
     if (sz == 4 && w == 8) {
-      // R5900 LWR preserves upper 32 bits when (ea & 3) != 0!
+      // R5900 LWR preserves upper 32 bits when (ea & 3) != 0.
       il.AddInstruction(il.SetRegister(
           8, insn.rt,
-          il.Or(8, il.And(8, read_gpr(il, 8, insn.rt), il.Const(8, 0xFFFFFFFF00000000ULL)),
-                il.ZeroExtend(8, merged))));
+          il.Or(8, il.And(8, read_gpr(il, 8, insn.rt), il.Const(8, 0xFFFFFFFF00000000ULL)), il.ZeroExtend(8, merged))));
     } else if (sz == 4) {
       write_gpr(il, 4, insn.rt, merged);
     } else {
@@ -416,22 +312,24 @@ void lift_unaligned_partial(size_t w, const MipsInsn& insn, LowLevelILFunction& 
     }
     il.MarkLabel(done_lbl);
   } else if (insn.op == MipsOp::Swl || insn.op == MipsOp::Sdl) {
-    il.AddInstruction(il.SetRegister(
-        4, sh, il.ShiftLeft(4, il.Sub(4, il.Const(4, byte_mask), il.And(4, il.LowPart(4, il.Register(w, ea)), il.Const(4, byte_mask))), il.Const(4, 3))));
+    il.AddInstruction(
+        il.SetRegister(4, sh,
+                       il.ShiftLeft(4, il.Sub(4, il.Const(4, byte_mask), il.And(4, ea_low4(), il.Const(4, byte_mask))),
+                                    il.Const(4, 3))));
     ExprId val = (sz == 4) ? read_gpr32(il, w, insn.rt) : read_gpr(il, w, insn.rt);
-    ExprId cur = il.Load(sz, il.Register(w, aligned));
+    ExprId cur = il.Load(sz, il.Register(aw, aligned));
     ExprId low_part = il.LogicalShiftRight(sz, val, il.Register(4, sh));
     ExprId clear_mask = il.Not(sz, il.LogicalShiftRight(sz, il.Const(sz, all_ones), il.Register(4, sh)));
-    il.AddInstruction(il.Store(sz, il.Register(w, aligned), il.Or(sz, il.And(sz, cur, clear_mask), low_part)));
+    il.AddInstruction(il.Store(sz, il.Register(aw, aligned), il.Or(sz, il.And(sz, cur, clear_mask), low_part)));
   } else {
     // Swr / Sdr
-    il.AddInstruction(il.SetRegister(
-        4, sh, il.ShiftLeft(4, il.And(4, il.LowPart(4, il.Register(w, ea)), il.Const(4, byte_mask)), il.Const(4, 3))));
+    il.AddInstruction(
+        il.SetRegister(4, sh, il.ShiftLeft(4, il.And(4, ea_low4(), il.Const(4, byte_mask)), il.Const(4, 3))));
     ExprId val = (sz == 4) ? read_gpr32(il, w, insn.rt) : read_gpr(il, w, insn.rt);
-    ExprId cur = il.Load(sz, il.Register(w, aligned));
+    ExprId cur = il.Load(sz, il.Register(aw, aligned));
     ExprId high_part = il.ShiftLeft(sz, val, il.Register(4, sh));
     ExprId keep_mask = il.Sub(sz, il.ShiftLeft(sz, il.Const(sz, 1), il.Register(4, sh)), il.Const(sz, 1));
-    il.AddInstruction(il.Store(sz, il.Register(w, aligned), il.Or(sz, il.And(sz, cur, keep_mask), high_part)));
+    il.AddInstruction(il.Store(sz, il.Register(aw, aligned), il.Or(sz, il.And(sz, cur, keep_mask), high_part)));
   }
 }
 
@@ -455,15 +353,22 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     }
   }
 
-  // Dispatch Phase 2/3 coprocessors.
+  // Dispatch coprocessor lifters; ensure any no-op encoding (e.g. $zero/vf0/zero-mask) emits at least Nop.
+  const size_t before_cop = il.GetInstructionCount();
   if (insn.op >= MipsOp::MmiMadd && insn.op <= MipsOp::Pexcw) {
-    return lift_r5900_mmi(insn, il);
+    const bool ok = lift_r5900_mmi(insn, il);
+    if (ok && il.GetInstructionCount() == before_cop) il.AddInstruction(il.Nop());
+    return ok;
   }
   if (insn.op >= MipsOp::Lqc2 && insn.op <= MipsOp::Vrxor && insn.branch_kind == BranchKind::None) {
-    return lift_r5900_cop2(insn, addr, il);
+    const bool ok = lift_r5900_cop2(insn, addr, il);
+    if (ok && il.GetInstructionCount() == before_cop) il.AddInstruction(il.Nop());
+    return ok;
   }
   if (insn.op == MipsOp::VfpuOp && insn.branch_kind == BranchKind::None) {
-    return lift_allegrex_vfpu(ctx, insn, addr, il);
+    const bool ok = lift_allegrex_vfpu(ctx, insn, addr, il);
+    if (ok && il.GetInstructionCount() == before_cop) il.AddInstruction(il.Nop());
+    return ok;
   }
 
   switch (insn.op) {
@@ -500,8 +405,9 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
           il.ArithShiftRight(4, read_gpr32(il, w, insn.rt), il.And(4, read_gpr32(il, w, insn.rs), il.Const(4, 0x1F))));
       return true;
     case MipsOp::Rotrv:
-      write_gpr(il, 4, insn.rd,
-                il.RotateRight(4, read_gpr32(il, w, insn.rt), il.And(4, read_gpr32(il, w, insn.rs), il.Const(4, 0x1F))));
+      write_gpr(
+          il, 4, insn.rd,
+          il.RotateRight(4, read_gpr32(il, w, insn.rt), il.And(4, read_gpr32(il, w, insn.rs), il.Const(4, 0x1F))));
       return true;
 
     // 64-bit shifts (R5900)
@@ -561,7 +467,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
         // Keep stack/gp pointer adjustments native 8-byte so BN StackFrameOffset tracks cleanly.
         write_gpr(il, 8, insn.rt, il.Add(8, read_gpr(il, 8, insn.rs), il.Const(8, sext64(insn.simm))));
       } else {
-        write_gpr32_sext(il, w, insn.rt, il.Add(4, read_gpr32(il, w, insn.rs), il.Const(4, static_cast<uint32_t>(insn.simm))));
+        write_gpr32_sext(il, w, insn.rt,
+                         il.Add(4, read_gpr32(il, w, insn.rs), il.Const(4, static_cast<uint32_t>(insn.simm))));
       }
       return true;
 
@@ -619,16 +526,21 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
 
     // Set-less-than
     case MipsOp::Slt:
-      write_gpr(il, w, insn.rd, il.BoolToInt(w, il.CompareSignedLessThan(w, read_gpr(il, w, insn.rs), read_gpr(il, w, insn.rt))));
+      write_gpr(il, w, insn.rd,
+                il.BoolToInt(w, il.CompareSignedLessThan(w, read_gpr(il, w, insn.rs), read_gpr(il, w, insn.rt))));
       return true;
     case MipsOp::Sltu:
-      write_gpr(il, w, insn.rd, il.BoolToInt(w, il.CompareUnsignedLessThan(w, read_gpr(il, w, insn.rs), read_gpr(il, w, insn.rt))));
+      write_gpr(il, w, insn.rd,
+                il.BoolToInt(w, il.CompareUnsignedLessThan(w, read_gpr(il, w, insn.rs), read_gpr(il, w, insn.rt))));
       return true;
     case MipsOp::Slti:
-      write_gpr(il, w, insn.rt, il.BoolToInt(w, il.CompareSignedLessThan(w, read_gpr(il, w, insn.rs), il.Const(w, sext64(insn.simm)))));
+      write_gpr(il, w, insn.rt,
+                il.BoolToInt(w, il.CompareSignedLessThan(w, read_gpr(il, w, insn.rs), il.Const(w, sext64(insn.simm)))));
       return true;
     case MipsOp::Sltiu:
-      write_gpr(il, w, insn.rt, il.BoolToInt(w, il.CompareUnsignedLessThan(w, read_gpr(il, w, insn.rs), il.Const(w, sext64(insn.simm)))));
+      write_gpr(
+          il, w, insn.rt,
+          il.BoolToInt(w, il.CompareUnsignedLessThan(w, read_gpr(il, w, insn.rs), il.Const(w, sext64(insn.simm)))));
       return true;
 
     // Conditional moves
@@ -639,9 +551,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
         return true;
       }
       LowLevelILLabel t_lbl, f_lbl;
-      ExprId cond = (insn.op == MipsOp::Movz)
-                        ? il.CompareEqual(w, read_gpr(il, w, insn.rt), il.Const(w, 0))
-                        : il.CompareNotEqual(w, read_gpr(il, w, insn.rt), il.Const(w, 0));
+      ExprId cond = (insn.op == MipsOp::Movz) ? il.CompareEqual(w, read_gpr(il, w, insn.rt), il.Const(w, 0))
+                                              : il.CompareNotEqual(w, read_gpr(il, w, insn.rt), il.Const(w, 0));
       il.AddInstruction(il.If(cond, t_lbl, f_lbl));
       il.MarkLabel(t_lbl);
       write_gpr(il, w, insn.rd, read_gpr(il, w, insn.rs));
@@ -676,8 +587,9 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
     case MipsOp::Mtsah:
       il.AddInstruction(il.SetRegister(
           4, REG_SA,
-          il.ShiftLeft(4, il.Xor(4, il.And(4, read_gpr32(il, 8, insn.rs), il.Const(4, 0x7)), il.Const(4, insn.uimm & 0x7u)),
-                       il.Const(4, 1))));
+          il.ShiftLeft(
+              4, il.Xor(4, il.And(4, read_gpr32(il, 8, insn.rs), il.Const(4, 0x7)), il.Const(4, insn.uimm & 0x7u)),
+              il.Const(4, 1))));
       return true;
 
     case MipsOp::Mult:
@@ -741,8 +653,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       auto a = [&]() { return read_gpr(il, 4, insn.rs); };
       auto b = [&]() { return read_gpr(il, 4, insn.rt); };
       LowLevelILLabel t_lbl, f_lbl, d_lbl;
-      ExprId cmp = (insn.op == MipsOp::Max) ? il.CompareSignedGreaterThan(4, a(), b())
-                                            : il.CompareSignedLessThan(4, a(), b());
+      ExprId cmp =
+          (insn.op == MipsOp::Max) ? il.CompareSignedGreaterThan(4, a(), b()) : il.CompareSignedLessThan(4, a(), b());
       il.AddInstruction(il.If(cmp, t_lbl, f_lbl));
       il.MarkLabel(t_lbl);
       write_gpr(il, 4, insn.rd, a());
@@ -770,8 +682,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       const uint32_t pos = insn.sa;
       const uint32_t size = static_cast<uint32_t>(insn.rd) + 1u;
       const uint32_t mask = (size >= 32u) ? 0xFFFFFFFFu : ((1u << size) - 1u);
-      ExprId shifted = (pos == 0) ? read_gpr(il, 4, insn.rs)
-                                  : il.LogicalShiftRight(4, read_gpr(il, 4, insn.rs), il.Const(4, pos));
+      ExprId shifted =
+          (pos == 0) ? read_gpr(il, 4, insn.rs) : il.LogicalShiftRight(4, read_gpr(il, 4, insn.rs), il.Const(4, pos));
       write_gpr(il, 4, insn.rt, (mask == 0xFFFFFFFFu) ? shifted : il.And(4, shifted, il.Const(4, mask)));
       return true;
     }
@@ -786,7 +698,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       const uint32_t clear_mask = ~(field_mask << pos);
       ExprId src = il.And(4, read_gpr(il, 4, insn.rs), il.Const(4, field_mask));
       if (pos != 0) src = il.ShiftLeft(4, src, il.Const(4, pos));
-      ExprId dst = (clear_mask == 0) ? src : il.Or(4, il.And(4, read_gpr(il, 4, insn.rt), il.Const(4, clear_mask)), src);
+      ExprId dst =
+          (clear_mask == 0) ? src : il.Or(4, il.And(4, read_gpr(il, 4, insn.rt), il.Const(4, clear_mask)), src);
       write_gpr(il, 4, insn.rt, dst);
       return true;
     }
@@ -873,12 +786,14 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
         }
         return true;
       }
-      il.AddInstruction(il.SetRegister(4, LLIL_TEMP(0), il.And(4, mem_addr32(il, 8, insn.rs, insn.simm), il.Const(4, ~0xFu))));
+      il.AddInstruction(
+          il.SetRegister(4, LLIL_TEMP(0), il.And(4, mem_addr32(il, 8, insn.rs, insn.simm), il.Const(4, ~0xFu))));
       if (insn.rt == REG_ZERO) {
         il.AddInstruction(il.SetRegister(8, kDiscardTemp, il.Load(8, il.Register(4, LLIL_TEMP(0)))));
       } else {
         il.AddInstruction(il.SetRegister(8, insn.rt, il.Load(8, il.Register(4, LLIL_TEMP(0)))));
-        il.AddInstruction(il.SetRegister(8, gpr_hi(insn.rt), il.Load(8, il.Add(4, il.Register(4, LLIL_TEMP(0)), il.Const(4, 8)))));
+        il.AddInstruction(
+            il.SetRegister(8, gpr_hi(insn.rt), il.Load(8, il.Add(4, il.Register(4, LLIL_TEMP(0)), il.Const(4, 8)))));
       }
       return true;
     }
@@ -904,7 +819,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
         il.AddInstruction(il.Store(8, mem_addr(il, 8, REG_SP, aligned_off + 8), hi_val));
         return true;
       }
-      il.AddInstruction(il.SetRegister(4, LLIL_TEMP(0), il.And(4, mem_addr32(il, 8, insn.rs, insn.simm), il.Const(4, ~0xFu))));
+      il.AddInstruction(
+          il.SetRegister(4, LLIL_TEMP(0), il.And(4, mem_addr32(il, 8, insn.rs, insn.simm), il.Const(4, ~0xFu))));
       il.AddInstruction(il.Store(8, il.Register(4, LLIL_TEMP(0)), read_gpr(il, 8, insn.rt)));
       il.AddInstruction(il.Store(8, il.Add(4, il.Register(4, LLIL_TEMP(0)), il.Const(4, 8)), hi_val));
       return true;
@@ -922,9 +838,11 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
 
     case MipsOp::Ll:
       if (insn.rt != REG_ZERO) {
-        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rt)}, INTRIN_LL, {mem_addr(il, 4, insn.rs, insn.simm)}));
+        il.AddInstruction(
+            il.Intrinsic({RegisterOrFlag::Register(insn.rt)}, INTRIN_LL, {mem_addr(il, 4, insn.rs, insn.simm)}));
       } else {
-        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_LL, {mem_addr(il, 4, insn.rs, insn.simm)}));
+        il.AddInstruction(
+            il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_LL, {mem_addr(il, 4, insn.rs, insn.simm)}));
       }
       return true;
     case MipsOp::Sc:
@@ -962,10 +880,12 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       il.AddInstruction(il.Trap(static_cast<int64_t>(insn.uimm)));
       return true;
     case MipsOp::Tge:
-      emit_trap_cond(il, il.CompareSignedGreaterEqual(w, read_gpr(il, w, insn.rs), read_gpr(il, w, insn.rt)), insn.uimm);
+      emit_trap_cond(il, il.CompareSignedGreaterEqual(w, read_gpr(il, w, insn.rs), read_gpr(il, w, insn.rt)),
+                     insn.uimm);
       return true;
     case MipsOp::Tgeu:
-      emit_trap_cond(il, il.CompareUnsignedGreaterEqual(w, read_gpr(il, w, insn.rs), read_gpr(il, w, insn.rt)), insn.uimm);
+      emit_trap_cond(il, il.CompareUnsignedGreaterEqual(w, read_gpr(il, w, insn.rs), read_gpr(il, w, insn.rt)),
+                     insn.uimm);
       return true;
     case MipsOp::Tlt:
       emit_trap_cond(il, il.CompareSignedLessThan(w, read_gpr(il, w, insn.rs), read_gpr(il, w, insn.rt)), insn.uimm);
@@ -1015,8 +935,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       }
       return true;
     case MipsOp::Mtc0:
-      il.AddInstruction(il.Intrinsic({}, INTRIN_MTC0,
-                                     {il.Const(4, insn.rd), il.Const(4, insn.sel), read_gpr32(il, w, insn.rt)}));
+      il.AddInstruction(
+          il.Intrinsic({}, INTRIN_MTC0, {il.Const(4, insn.rd), il.Const(4, insn.sel), read_gpr32(il, w, insn.rt)}));
       return true;
     case MipsOp::Cfc0:
       if (insn.rt != REG_ZERO) {
@@ -1039,8 +959,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       }
       return true;
     case MipsOp::Mtdr:
-      il.AddInstruction(il.Intrinsic({}, INTRIN_MTDR,
-                                     {il.Const(4, insn.rd), il.Const(4, insn.sel), read_gpr32(il, 8, insn.rt)}));
+      il.AddInstruction(
+          il.Intrinsic({}, INTRIN_MTDR, {il.Const(4, insn.rd), il.Const(4, insn.sel), read_gpr32(il, 8, insn.rt)}));
       return true;
     case MipsOp::Ei:
       if (profile == MipsProfile::Allegrex && insn.rt != REG_ZERO) {
@@ -1056,10 +976,18 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_DI, {}));
       }
       return true;
-    case MipsOp::Tlbr: il.AddInstruction(il.Intrinsic({}, INTRIN_TLBR, {})); return true;
-    case MipsOp::Tlbwi: il.AddInstruction(il.Intrinsic({}, INTRIN_TLBWI, {})); return true;
-    case MipsOp::Tlbwr: il.AddInstruction(il.Intrinsic({}, INTRIN_TLBWR, {})); return true;
-    case MipsOp::Tlbp: il.AddInstruction(il.Intrinsic({}, INTRIN_TLBP, {})); return true;
+    case MipsOp::Tlbr:
+      il.AddInstruction(il.Intrinsic({}, INTRIN_TLBR, {}));
+      return true;
+    case MipsOp::Tlbwi:
+      il.AddInstruction(il.Intrinsic({}, INTRIN_TLBWI, {}));
+      return true;
+    case MipsOp::Tlbwr:
+      il.AddInstruction(il.Intrinsic({}, INTRIN_TLBWR, {}));
+      return true;
+    case MipsOp::Tlbp:
+      il.AddInstruction(il.Intrinsic({}, INTRIN_TLBP, {}));
+      return true;
     case MipsOp::Eret:
       il.AddInstruction(il.Intrinsic({}, INTRIN_ERET, {}));
       il.AddInstruction(il.Return(il.ConstPointer(4, 0)));
@@ -1068,14 +996,21 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       il.AddInstruction(il.Intrinsic({}, INTRIN_DERET, {}));
       il.AddInstruction(il.Return(il.ConstPointer(4, 0)));
       return true;
-    case MipsOp::Rfe: il.AddInstruction(il.Intrinsic({}, INTRIN_RFE, {})); return true;
-    case MipsOp::Wait: il.AddInstruction(il.Intrinsic({}, INTRIN_WAIT, {})); return true;
-    case MipsOp::Iack: il.AddInstruction(il.Intrinsic({}, INTRIN_IACK, {})); return true;
+    case MipsOp::Rfe:
+      il.AddInstruction(il.Intrinsic({}, INTRIN_RFE, {}));
+      return true;
+    case MipsOp::Wait:
+      il.AddInstruction(il.Intrinsic({}, INTRIN_WAIT, {}));
+      return true;
+    case MipsOp::Iack:
+      il.AddInstruction(il.Intrinsic({}, INTRIN_IACK, {}));
+      return true;
     case MipsOp::Rdpgpr:
       if (insn.rd != REG_ZERO) {
         il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(insn.rd)}, INTRIN_RDPGPR, {il.Const(4, insn.rt)}));
       } else {
-        il.AddInstruction(il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_RDPGPR, {il.Const(4, insn.rt)}));
+        il.AddInstruction(
+            il.Intrinsic({RegisterOrFlag::Register(kDiscardTemp)}, INTRIN_RDPGPR, {il.Const(4, insn.rt)}));
       }
       return true;
     case MipsOp::Wrpgpr:
@@ -1113,7 +1048,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       if (insn.rd == 31) {
         il.AddInstruction(il.SetRegister(4, REG_FCR31, read_gpr32(il, w, insn.rt)));
         il.AddInstruction(il.SetFlag(
-            FLAG_FCC0, il.CompareNotEqual(4, il.And(4, read_gpr32(il, w, insn.rt), il.Const(4, 1u << 23)), il.Const(4, 0))));
+            FLAG_FCC0,
+            il.CompareNotEqual(4, il.And(4, read_gpr32(il, w, insn.rt), il.Const(4, 1u << 23)), il.Const(4, 0))));
       } else {
         il.AddInstruction(il.Nop());
       }
@@ -1148,7 +1084,8 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       return true;
     case MipsOp::RsqrtS:
       // R5900 rsqrt.s fd, fs, ft => fs / sqrt(|ft|)
-      write_fpr(il, insn.sa, il.FloatDiv(4, read_fpr(il, insn.rd), il.FloatSqrt(4, il.FloatAbs(4, read_fpr(il, insn.rt)))));
+      write_fpr(il, insn.sa,
+                il.FloatDiv(4, read_fpr(il, insn.rd), il.FloatSqrt(4, il.FloatAbs(4, read_fpr(il, insn.rt)))));
       return true;
     case MipsOp::AddaS:
       il.AddInstruction(il.SetRegister(4, REG_FACC, il.FloatAdd(4, read_fpr(il, insn.rd), read_fpr(il, insn.rt))));
@@ -1160,12 +1097,14 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       il.AddInstruction(il.SetRegister(4, REG_FACC, il.FloatMult(4, read_fpr(il, insn.rd), read_fpr(il, insn.rt))));
       return true;
     case MipsOp::MaddS:
-      write_fpr(il, insn.sa,
-                il.FloatAdd(4, il.Register(4, REG_FACC), il.FloatMult(4, read_fpr(il, insn.rd), read_fpr(il, insn.rt))));
+      write_fpr(
+          il, insn.sa,
+          il.FloatAdd(4, il.Register(4, REG_FACC), il.FloatMult(4, read_fpr(il, insn.rd), read_fpr(il, insn.rt))));
       return true;
     case MipsOp::MsubS:
-      write_fpr(il, insn.sa,
-                il.FloatSub(4, il.Register(4, REG_FACC), il.FloatMult(4, read_fpr(il, insn.rd), read_fpr(il, insn.rt))));
+      write_fpr(
+          il, insn.sa,
+          il.FloatSub(4, il.Register(4, REG_FACC), il.FloatMult(4, read_fpr(il, insn.rd), read_fpr(il, insn.rt))));
       return true;
     case MipsOp::MaddaS:
       il.AddInstruction(il.SetRegister(
@@ -1223,8 +1162,10 @@ bool lift_mips_insn(const LiftContext& ctx, const MipsInsn& insn, uint64_t addr,
       return true;
     case MipsOp::Jalr:
       if (insn.rd == REG_ZERO) {
-        if (insn.rs == REG_RA) il.AddInstruction(il.Return(read_gpr32(il, w, REG_RA)));
-        else il.AddInstruction(il.Jump(read_gpr32(il, w, insn.rs)));
+        if (insn.rs == REG_RA)
+          il.AddInstruction(il.Return(read_gpr32(il, w, REG_RA)));
+        else
+          il.AddInstruction(il.Jump(read_gpr32(il, w, insn.rs)));
       } else {
         il.AddInstruction(il.Call(read_gpr32(il, w, insn.rs)));
       }
@@ -1285,20 +1226,24 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
 
   // Indirect jump / Return (jr, or jalr $zero, $rs)
   if (br.branch_kind == BranchKind::Return || br.branch_kind == BranchKind::IndirectJump) {
-    const bool need_snap = delay && delay->op != MipsOp::Nop &&
-                           (delay->op == MipsOp::Invalid || delay_may_write_gpr(*delay, br.rs));
+    const bool need_snap =
+        delay && delay->op != MipsOp::Nop && (delay->op == MipsOp::Invalid || mips_writes_gpr(*delay, br.rs));
     if (need_snap) {
       // Snapshot jump register into kBranchTemp (disjoint from all delay-slot temps!).
       il.AddInstruction(il.SetRegister(4, kBranchTemp, read_gpr32(il, w, br.rs)));
       emit_delay();
       ExprId tgt = il.Register(4, kBranchTemp);
-      if (br.branch_kind == BranchKind::Return) il.AddInstruction(il.Return(tgt));
-      else il.AddInstruction(il.Jump(tgt));
+      if (br.branch_kind == BranchKind::Return)
+        il.AddInstruction(il.Return(tgt));
+      else
+        il.AddInstruction(il.Jump(tgt));
     } else {
       emit_delay();
       ExprId tgt = read_gpr32(il, w, br.rs);
-      if (br.branch_kind == BranchKind::Return) il.AddInstruction(il.Return(tgt));
-      else il.AddInstruction(il.Jump(tgt));
+      if (br.branch_kind == BranchKind::Return)
+        il.AddInstruction(il.Return(tgt));
+      else
+        il.AddInstruction(il.Jump(tgt));
     }
     return true;
   }
@@ -1307,7 +1252,7 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
   if (br.branch_kind == BranchKind::IndirectCall) {
     const bool link_writes_rs = (br.rd != REG_RA && br.rd != REG_ZERO && br.rd == br.rs);
     const bool need_snap = link_writes_rs || (delay && delay->op != MipsOp::Nop &&
-                                              (delay->op == MipsOp::Invalid || delay_may_write_gpr(*delay, br.rs)));
+                                              (delay->op == MipsOp::Invalid || mips_writes_gpr(*delay, br.rs)));
     if (need_snap) {
       // Snapshot target BEFORE link write & delay slot so `jalr $t9, $t9` jumps to OLD $t9 while delay sees NEW $t9!
       il.AddInstruction(il.SetRegister(4, kBranchTemp, read_gpr32(il, w, br.rs)));
@@ -1333,8 +1278,7 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
     if (is_call) {
       // bltzal/bgezal/bltzall/bgezall do NOT end the basic block; never emit mid-block LLIL_JUMP!
       // MIPS hardware unconditionally writes $ra = PC + 8 even when not taken (e.g. PIC `bltzal $0, .+4`).
-      const bool never_taken_link =
-          (br.op == MipsOp::Bltzal || br.op == MipsOp::Bltzall) && br.rs == REG_ZERO;
+      const bool never_taken_link = (br.op == MipsOp::Bltzal || br.op == MipsOp::Bltzall) && br.rs == REG_ZERO;
       if (never_taken_link) {
         il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
         if (!br.branch_likely) emit_delay();
@@ -1385,7 +1329,8 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
         il.AddInstruction(il.SetRegister(1, kBranchTemp, il.BoolToInt(1, branch_cond_expr(profile, br, il))));
         il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
         emit_delay();
-        il.AddInstruction(il.If(il.CompareNotEqual(1, il.Register(1, kBranchTemp), il.Const(1, 0)), taken_lbl, done_lbl));
+        il.AddInstruction(
+            il.If(il.CompareNotEqual(1, il.Register(1, kBranchTemp), il.Const(1, 0)), taken_lbl, done_lbl));
       } else {
         il.AddInstruction(il.SetRegister(w, REG_RA, il.ConstPointer(w, fallthrough)));
         emit_delay();
@@ -1402,8 +1347,8 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
       // Branch-likely: delay slot executes ONLY when taken, NULLIFIED when not taken!
       LowLevelILLabel taken_lbl, not_taken_lbl;
       BNLowLevelILLabel* false_existing = safe_label_for_addr(il, fallthrough);
-      il.AddInstruction(il.If(branch_cond_expr(profile, br, il), taken_lbl,
-                              false_existing ? *false_existing : not_taken_lbl));
+      il.AddInstruction(
+          il.If(branch_cond_expr(profile, br, il), taken_lbl, false_existing ? *false_existing : not_taken_lbl));
       il.MarkLabel(taken_lbl);
       emit_delay();
       emit_jump_to_target(il, br.target);
@@ -1426,8 +1371,7 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
                               false_existing ? *false_existing : not_taken_lbl));
     } else {
       emit_delay();
-      il.AddInstruction(il.If(branch_cond_expr(profile, br, il),
-                              true_existing ? *true_existing : taken_lbl,
+      il.AddInstruction(il.If(branch_cond_expr(profile, br, il), true_existing ? *true_existing : taken_lbl,
                               false_existing ? *false_existing : not_taken_lbl));
     }
     if (!true_existing) {

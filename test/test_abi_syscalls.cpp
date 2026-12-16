@@ -57,9 +57,7 @@ TEST_CASE("commercial ABI rules: all-12 $f20..$f31 saved, soft-float double in G
   REQUIRE(eabi64 && n32 && eabi32);
 
   // Commercial PS2 EABI64 and PSP EABI32 save ALL 12 FPRs $f20..$f31; N32 saves even-only!
-  auto has_reg = [](const std::vector<uint32_t>& v, uint32_t r) {
-    return std::find(v.begin(), v.end(), r) != v.end();
-  };
+  auto has_reg = [](const std::vector<uint32_t>& v, uint32_t r) { return std::find(v.begin(), v.end(), r) != v.end(); };
   const auto ee_saved = eabi64->GetCalleeSavedRegisters();
   const auto n32_saved = n32->GetCalleeSavedRegisters();
   const auto psp_saved = eabi32->GetCalleeSavedRegisters();
@@ -98,6 +96,19 @@ TEST_CASE("commercial ABI rules: all-12 $f20..$f31 saved, soft-float double in G
   CHECK(psp_locs[1].components[0].variable == Variable::Register(REG_A2));
   CHECK(psp_locs[1].components[1].variable == Variable::Register(REG_A3));
   CHECK(psp_locs[2].components[0].variable == Variable::Register(fpr_reg(12)));
+
+  // Restricted permittedRegs ($a0..$a2): 8-byte aligned spill must not burn $a1 before placing trailing int32.
+  std::vector<FunctionParameter> spill_params = {
+      {"a", Type::IntegerType(4, true)},
+      {"b", Type::IntegerType(8, true)},
+      {"c", Type::IntegerType(4, true)},
+  };
+  std::set<uint32_t> three_regs = {REG_A0, REG_A1, REG_A2};
+  auto spill_locs = eabi32->GetParameterLocations(nullptr, std::nullopt, spill_params, three_regs);
+  REQUIRE(spill_locs.size() == 3);
+  CHECK(spill_locs[0].components[0].variable == Variable::Register(REG_A0));
+  CHECK(spill_locs[1].components[0].variable.type == StackVariableSourceType);
+  CHECK(spill_locs[2].components[0].variable == Variable::Register(REG_A1));
 }
 
 TEST_CASE("PS2 EE positive (0x42 SignalSema) and negative (-0x43 iSignalSema) syscalls resolve in HLIL") {
@@ -105,24 +116,26 @@ TEST_CASE("PS2 EE positive (0x42 SignalSema) and negative (-0x43 iSignalSema) sy
   REQUIRE(ee_plat != nullptr);
 
   // Positive syscall: addiu $v1, $zero, 0x42; syscall; jr $ra; nop
-  auto bv_pos = make_code_view(ee_plat, 0x00100000, {
-      i_op(0x09, REG_ZERO, REG_V1, 0x42),
-      0x0000000Cu,
-      r_op(REG_RA, 0, 0, 0, 0x08),
-      0u,
-  });
+  auto bv_pos = make_code_view(ee_plat, 0x00100000,
+                               {
+                                   i_op(0x09, REG_ZERO, REG_V1, 0x42),
+                                   0x0000000Cu,
+                                   r_op(REG_RA, 0, 0, 0, 0x08),
+                                   0u,
+                               });
   auto funcs_pos = bv_pos->GetAnalysisFunctionList();
   REQUIRE(funcs_pos.size() == 1);
   const std::string hlil_pos = dump_hlil(funcs_pos[0]);
   CHECK_MSG(hlil_pos.find("SignalSema") != std::string::npos, "expected SignalSema in HLIL, got:\n" << hlil_pos);
 
   // Negative ISR syscall: addiu $v1, $zero, -0x43 (0xFFBD); syscall; jr $ra; nop
-  auto bv_neg = make_code_view(ee_plat, 0x00100000, {
-      i_op(0x09, REG_ZERO, REG_V1, -0x43),
-      0x0000000Cu,
-      r_op(REG_RA, 0, 0, 0, 0x08),
-      0u,
-  });
+  auto bv_neg = make_code_view(ee_plat, 0x00100000,
+                               {
+                                   i_op(0x09, REG_ZERO, REG_V1, -0x43),
+                                   0x0000000Cu,
+                                   r_op(REG_RA, 0, 0, 0, 0x08),
+                                   0u,
+                               });
   auto funcs_neg = bv_neg->GetAnalysisFunctionList();
   REQUIRE(funcs_neg.size() == 1);
   const std::string hlil_neg = dump_hlil(funcs_neg[0]);
@@ -134,11 +147,12 @@ TEST_CASE("$gp metadata seeds ConstantPointerValue in CallingConvention::GetInco
   REQUIRE(psp_plat != nullptr);
 
   // lw $v0, -0x7F00($gp); jr $ra; nop
-  auto bv = make_code_view(psp_plat, 0x08804000, {
-      i_op(0x23, REG_GP, REG_V0, static_cast<int16_t>(-0x7F00)),
-      r_op(REG_RA, 0, 0, 0, 0x08),
-      0u,
-  });
+  auto bv = make_code_view(psp_plat, 0x08804000,
+                           {
+                               i_op(0x23, REG_GP, REG_V0, static_cast<int16_t>(-0x7F00)),
+                               r_op(REG_RA, 0, 0, 0, 0x08),
+                               0u,
+                           });
   bv->StoreMetadata("ps2psp.gp", new Metadata(uint64_t{0x08908000}));
   bv->Reanalyze();
   bv->UpdateAnalysisAndWait();
@@ -147,7 +161,8 @@ TEST_CASE("$gp metadata seeds ConstantPointerValue in CallingConvention::GetInco
   REQUIRE(funcs.size() == 1);
   const std::string hlil = dump_hlil(funcs[0]);
   // 0x08908000 - 0x7F00 = 0x08900100
-  CHECK_MSG(hlil.find("0x8900100") != std::string::npos, "expected $gp-folded address 0x8900100 in HLIL, got:\n" << hlil);
+  CHECK_MSG(hlil.find("0x8900100") != std::string::npos, "expected $gp-folded address 0x8900100 in HLIL, got:\n"
+                                                             << hlil);
 }
 
 TEST_CASE("embedded OS databases (EE syscalls, IOP ordinals, zlib PSP NIDs) and TypeLibraries load cleanly") {
@@ -192,7 +207,7 @@ TEST_CASE("embedded OS databases (EE syscalls, IOP ordinals, zlib PSP NIDs) and 
   CHECK(!exit_fn->CanReturn().GetValue());
 }
 
-TEST_CASE("SDK database & prototype hardening: const pointees, short int, non-pure funcs, IOP structs, EE syscalls") {
+TEST_CASE("SDK databases and prototypes: const pointees, short int, non-pure funcs, IOP structs, EE syscalls") {
   // 1) Commercial EE syscalls: 0x00 RFU000_FullReset (noreturn), 0x3C SetupThread, 0x3D SetupHeap, no bogus 0x78.
   auto* sys0 = ps2psp::data::lookup_ps2_ee_syscall(0x00);
   REQUIRE(sys0 != nullptr);

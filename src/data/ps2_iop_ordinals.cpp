@@ -1,7 +1,6 @@
 #include "data/ps2_iop_ordinals.hpp"
 
 #include <algorithm>
-#include <cstring>
 #include <iterator>
 
 namespace ps2psp::data {

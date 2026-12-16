@@ -45,26 +45,6 @@ PROTO_ALIASES = {
     "sceHprmUnregisterCallback": "sceHprmUnregitserCallback",
 }
 
-CORE_LIBS = {
-    "ThreadManForUser", "ThreadManForKernel",
-    "IoFileMgrForUser", "IoFileMgrForKernel",
-    "SysMemUserForUser", "SysMemForKernel",
-    "LoadExecForUser", "LoadExecForKernel",
-    "ModuleMgrForUser", "ModuleMgrForKernel",
-    "LoadCoreForKernel", "UtilsForUser", "UtilsForKernel",
-    "InterruptManager", "InterruptManagerForKernel",
-    "StdioForUser", "StdioForKernel",
-    "Kernel_Library", "SysclibForKernel",
-    "sceSuspendForUser", "sceDisplay", "sceDisplay_driver",
-    "sceGe_user", "sceGe_driver", "sceCtrl", "sceCtrl_driver",
-    "sceAudio", "sceAudio_driver", "sceUtility", "scePower", "scePower_driver",
-    "sceRtc", "sceUmdUser", "sceSasCore", "sceAtrac3plus", "sceMpeg", "sceMp3",
-    "sceLibFont", "scePsmf", "scePsmfPlayer", "sceNet", "sceNetInet",
-    "sceNetApctl", "sceNetAdhoc", "sceNetAdhocctl", "sceNetResolver",
-    "sceHttp", "sceSsl", "sceWlanDrv", "sceImpose", "sceHprm", "sceDmac",
-    "sceVaudio", "sceOpenPSID", "sceChnnlsv", "sceDeflt", "sceGzip",
-}
-
 SAFE_TYPES = {
     "void", "char", "short", "int", "long", "float", "double",
     "unsigned", "signed", "const", "volatile",
@@ -150,7 +130,7 @@ def strip_comments(text: str) -> str:
     return text
 
 
-def is_placeholder_name(name: str, lib: str, nid: int) -> bool:
+def is_placeholder_name(name: str) -> bool:
     if not name:
         return True
     if re.search(r"_[0-9A-Fa-f]{8}$", name):
@@ -183,7 +163,7 @@ def parse_psplibdoc(psplibdoc_dir: pathlib.Path) -> dict[tuple[str, int], str]:
                     except ValueError:
                         continue
                     key = (lname, nid)
-                    if key not in nids or is_placeholder_name(nids[key], lname, nid):
+                    if key not in nids or is_placeholder_name(nids[key]):
                         nids[key] = ename
     return nids
 
@@ -199,7 +179,7 @@ def parse_pspsdk_stubs(pspsdk_dir: pathlib.Path, nids: dict[tuple[str, int], str
             nid = int(m.group(2), 16)
             fname = m.group(3).strip()
             key = (lib, nid)
-            if key not in nids or is_placeholder_name(nids[key], lib, nid):
+            if key not in nids or is_placeholder_name(nids[key]):
                 nids[key] = fname
 
 
@@ -343,7 +323,7 @@ def main() -> int:
     by_lib: dict[str, list[tuple[int, str]]] = {}
     all_func_names: set[str] = set()
     for (lib, nid), name in nids.items():
-        if is_placeholder_name(name, lib, nid):
+        if is_placeholder_name(name):
             continue
         by_lib.setdefault(lib, []).append((nid, name))
         all_func_names.add(name)

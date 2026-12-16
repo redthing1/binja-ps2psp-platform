@@ -2,6 +2,7 @@
 #include <cstring>
 #include <string>
 
+#include "util.hpp"
 #include "vu/vu_types.hpp"
 
 using namespace BinaryNinja;
@@ -34,25 +35,6 @@ std::string dest_dot(uint8_t d) {
   if (d & 2u) s += 'z';
   if (d & 1u) s += 'w';
   return (s.size() > 1) ? s : "";
-}
-
-std::string hex_s32(int32_t v) {
-  char buf[32];
-  if (v < 0) std::snprintf(buf, sizeof(buf), "-0x%x", static_cast<uint32_t>(-static_cast<int64_t>(v)));
-  else std::snprintf(buf, sizeof(buf), "0x%x", static_cast<uint32_t>(v));
-  return buf;
-}
-
-std::string hex_u32(uint32_t v) {
-  char buf[32];
-  std::snprintf(buf, sizeof(buf), "0x%x", v);
-  return buf;
-}
-
-std::string hex_addr(uint64_t v) {
-  char buf[32];
-  std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
-  return buf;
 }
 
 void tok_comma(std::vector<InstructionTextToken>& t) { t.emplace_back(OperandSeparatorToken, ", "); }
@@ -137,33 +119,87 @@ void format_upper(const VuUpperInsn& u, std::vector<InstructionTextToken>& t) {
   };
 
   switch (u.op) {
-    case VuUpperOp::Nop: t.emplace_back(InstructionToken, "nop"); break;
-    case VuUpperOp::Add: emit_3("add"); break;
-    case VuUpperOp::AddBc: emit_bc("add"); break;
-    case VuUpperOp::AddI: emit_iq("addi", "I"); break;
-    case VuUpperOp::AddQ: emit_iq("addq", "Q"); break;
-    case VuUpperOp::Sub: emit_3("sub"); break;
-    case VuUpperOp::SubBc: emit_bc("sub"); break;
-    case VuUpperOp::SubI: emit_iq("subi", "I"); break;
-    case VuUpperOp::SubQ: emit_iq("subq", "Q"); break;
-    case VuUpperOp::Mul: emit_3("mul"); break;
-    case VuUpperOp::MulBc: emit_bc("mul"); break;
-    case VuUpperOp::MulI: emit_iq("muli", "I"); break;
-    case VuUpperOp::MulQ: emit_iq("mulq", "Q"); break;
-    case VuUpperOp::Madd: emit_3("madd"); break;
-    case VuUpperOp::MaddBc: emit_bc("madd"); break;
-    case VuUpperOp::MaddI: emit_iq("maddi", "I"); break;
-    case VuUpperOp::MaddQ: emit_iq("maddq", "Q"); break;
-    case VuUpperOp::Msub: emit_3("msub"); break;
-    case VuUpperOp::MsubBc: emit_bc("msub"); break;
-    case VuUpperOp::MsubI: emit_iq("msubi", "I"); break;
-    case VuUpperOp::MsubQ: emit_iq("msubq", "Q"); break;
-    case VuUpperOp::Max: emit_3("max"); break;
-    case VuUpperOp::MaxBc: emit_bc("max"); break;
-    case VuUpperOp::MaxI: emit_iq("maxi", "I"); break;
-    case VuUpperOp::Mini: emit_3("mini"); break;
-    case VuUpperOp::MiniBc: emit_bc("mini"); break;
-    case VuUpperOp::MiniI: emit_iq("minii", "I"); break;
+    case VuUpperOp::Nop:
+      t.emplace_back(InstructionToken, "nop");
+      break;
+    case VuUpperOp::Add:
+      emit_3("add");
+      break;
+    case VuUpperOp::AddBc:
+      emit_bc("add");
+      break;
+    case VuUpperOp::AddI:
+      emit_iq("addi", "I");
+      break;
+    case VuUpperOp::AddQ:
+      emit_iq("addq", "Q");
+      break;
+    case VuUpperOp::Sub:
+      emit_3("sub");
+      break;
+    case VuUpperOp::SubBc:
+      emit_bc("sub");
+      break;
+    case VuUpperOp::SubI:
+      emit_iq("subi", "I");
+      break;
+    case VuUpperOp::SubQ:
+      emit_iq("subq", "Q");
+      break;
+    case VuUpperOp::Mul:
+      emit_3("mul");
+      break;
+    case VuUpperOp::MulBc:
+      emit_bc("mul");
+      break;
+    case VuUpperOp::MulI:
+      emit_iq("muli", "I");
+      break;
+    case VuUpperOp::MulQ:
+      emit_iq("mulq", "Q");
+      break;
+    case VuUpperOp::Madd:
+      emit_3("madd");
+      break;
+    case VuUpperOp::MaddBc:
+      emit_bc("madd");
+      break;
+    case VuUpperOp::MaddI:
+      emit_iq("maddi", "I");
+      break;
+    case VuUpperOp::MaddQ:
+      emit_iq("maddq", "Q");
+      break;
+    case VuUpperOp::Msub:
+      emit_3("msub");
+      break;
+    case VuUpperOp::MsubBc:
+      emit_bc("msub");
+      break;
+    case VuUpperOp::MsubI:
+      emit_iq("msubi", "I");
+      break;
+    case VuUpperOp::MsubQ:
+      emit_iq("msubq", "Q");
+      break;
+    case VuUpperOp::Max:
+      emit_3("max");
+      break;
+    case VuUpperOp::MaxBc:
+      emit_bc("max");
+      break;
+    case VuUpperOp::MaxI:
+      emit_iq("maxi", "I");
+      break;
+    case VuUpperOp::Mini:
+      emit_3("mini");
+      break;
+    case VuUpperOp::MiniBc:
+      emit_bc("mini");
+      break;
+    case VuUpperOp::MiniI:
+      emit_iq("minii", "I");
+      break;
     case VuUpperOp::Opmsub:
       t.emplace_back(InstructionToken, "opmsub.xyz");
       t.emplace_back(TextToken, " ");
@@ -173,26 +209,66 @@ void format_upper(const VuUpperInsn& u, std::vector<InstructionTextToken>& t) {
       tok_comma(t);
       tok_vf(t, u.ft);
       break;
-    case VuUpperOp::Adda: emit_a3("adda"); break;
-    case VuUpperOp::AddaBc: emit_abc("adda"); break;
-    case VuUpperOp::AddaI: emit_aiq("addai", "I"); break;
-    case VuUpperOp::AddaQ: emit_aiq("addaq", "Q"); break;
-    case VuUpperOp::Suba: emit_a3("suba"); break;
-    case VuUpperOp::SubaBc: emit_abc("suba"); break;
-    case VuUpperOp::SubaI: emit_aiq("subai", "I"); break;
-    case VuUpperOp::SubaQ: emit_aiq("subaq", "Q"); break;
-    case VuUpperOp::Mula: emit_a3("mula"); break;
-    case VuUpperOp::MulaBc: emit_abc("mula"); break;
-    case VuUpperOp::MulaI: emit_aiq("mulai", "I"); break;
-    case VuUpperOp::MulaQ: emit_aiq("mulaq", "Q"); break;
-    case VuUpperOp::Madda: emit_a3("madda"); break;
-    case VuUpperOp::MaddaBc: emit_abc("madda"); break;
-    case VuUpperOp::MaddaI: emit_aiq("maddai", "I"); break;
-    case VuUpperOp::MaddaQ: emit_aiq("maddaq", "Q"); break;
-    case VuUpperOp::Msuba: emit_a3("msuba"); break;
-    case VuUpperOp::MsubaBc: emit_abc("msuba"); break;
-    case VuUpperOp::MsubaI: emit_aiq("msubai", "I"); break;
-    case VuUpperOp::MsubaQ: emit_aiq("msubaq", "Q"); break;
+    case VuUpperOp::Adda:
+      emit_a3("adda");
+      break;
+    case VuUpperOp::AddaBc:
+      emit_abc("adda");
+      break;
+    case VuUpperOp::AddaI:
+      emit_aiq("addai", "I");
+      break;
+    case VuUpperOp::AddaQ:
+      emit_aiq("addaq", "Q");
+      break;
+    case VuUpperOp::Suba:
+      emit_a3("suba");
+      break;
+    case VuUpperOp::SubaBc:
+      emit_abc("suba");
+      break;
+    case VuUpperOp::SubaI:
+      emit_aiq("subai", "I");
+      break;
+    case VuUpperOp::SubaQ:
+      emit_aiq("subaq", "Q");
+      break;
+    case VuUpperOp::Mula:
+      emit_a3("mula");
+      break;
+    case VuUpperOp::MulaBc:
+      emit_abc("mula");
+      break;
+    case VuUpperOp::MulaI:
+      emit_aiq("mulai", "I");
+      break;
+    case VuUpperOp::MulaQ:
+      emit_aiq("mulaq", "Q");
+      break;
+    case VuUpperOp::Madda:
+      emit_a3("madda");
+      break;
+    case VuUpperOp::MaddaBc:
+      emit_abc("madda");
+      break;
+    case VuUpperOp::MaddaI:
+      emit_aiq("maddai", "I");
+      break;
+    case VuUpperOp::MaddaQ:
+      emit_aiq("maddaq", "Q");
+      break;
+    case VuUpperOp::Msuba:
+      emit_a3("msuba");
+      break;
+    case VuUpperOp::MsubaBc:
+      emit_abc("msuba");
+      break;
+    case VuUpperOp::MsubaI:
+      emit_aiq("msubai", "I");
+      break;
+    case VuUpperOp::MsubaQ:
+      emit_aiq("msubaq", "Q");
+      break;
     case VuUpperOp::Opmula:
       t.emplace_back(InstructionToken, "opmula.xyz");
       t.emplace_back(TextToken, " ");
@@ -202,7 +278,9 @@ void format_upper(const VuUpperInsn& u, std::vector<InstructionTextToken>& t) {
       tok_comma(t);
       tok_vf(t, u.ft);
       break;
-    case VuUpperOp::Abs: emit_cv("abs"); break;
+    case VuUpperOp::Abs:
+      emit_cv("abs");
+      break;
     case VuUpperOp::Clipw:
       t.emplace_back(InstructionToken, "clipw.xyz");
       t.emplace_back(TextToken, " ");
@@ -210,14 +288,30 @@ void format_upper(const VuUpperInsn& u, std::vector<InstructionTextToken>& t) {
       tok_comma(t);
       tok_vf_bc(t, u.ft, 3);
       break;
-    case VuUpperOp::Itof0: emit_cv("itof0"); break;
-    case VuUpperOp::Itof4: emit_cv("itof4"); break;
-    case VuUpperOp::Itof12: emit_cv("itof12"); break;
-    case VuUpperOp::Itof15: emit_cv("itof15"); break;
-    case VuUpperOp::Ftoi0: emit_cv("ftoi0"); break;
-    case VuUpperOp::Ftoi4: emit_cv("ftoi4"); break;
-    case VuUpperOp::Ftoi12: emit_cv("ftoi12"); break;
-    case VuUpperOp::Ftoi15: emit_cv("ftoi15"); break;
+    case VuUpperOp::Itof0:
+      emit_cv("itof0");
+      break;
+    case VuUpperOp::Itof4:
+      emit_cv("itof4");
+      break;
+    case VuUpperOp::Itof12:
+      emit_cv("itof12");
+      break;
+    case VuUpperOp::Itof15:
+      emit_cv("itof15");
+      break;
+    case VuUpperOp::Ftoi0:
+      emit_cv("ftoi0");
+      break;
+    case VuUpperOp::Ftoi4:
+      emit_cv("ftoi4");
+      break;
+    case VuUpperOp::Ftoi12:
+      emit_cv("ftoi12");
+      break;
+    case VuUpperOp::Ftoi15:
+      emit_cv("ftoi15");
+      break;
     default:
       t.emplace_back(InstructionToken, "?upper");
       break;
@@ -347,10 +441,18 @@ void format_lower(const VuLowerInsn& l, std::vector<InstructionTextToken>& t) {
       tok_vi(t, l.is);
       t.emplace_back(EndMemoryOperandToken, ")");
       break;
-    case VuLowerOp::Iadd: emit_i3("iadd"); break;
-    case VuLowerOp::Isub: emit_i3("isub"); break;
-    case VuLowerOp::Iand: emit_i3("iand"); break;
-    case VuLowerOp::Ior: emit_i3("ior"); break;
+    case VuLowerOp::Iadd:
+      emit_i3("iadd");
+      break;
+    case VuLowerOp::Isub:
+      emit_i3("isub");
+      break;
+    case VuLowerOp::Iand:
+      emit_i3("iand");
+      break;
+    case VuLowerOp::Ior:
+      emit_i3("ior");
+      break;
     case VuLowerOp::Iaddi:
       t.emplace_back(InstructionToken, "iaddi");
       t.emplace_back(TextToken, " ");
@@ -387,8 +489,12 @@ void format_lower(const VuLowerInsn& l, std::vector<InstructionTextToken>& t) {
       tok_comma(t);
       tok_vf_bc(t, l.it, l.ftf);
       break;
-    case VuLowerOp::Waitq: t.emplace_back(InstructionToken, "waitq"); break;
-    case VuLowerOp::Waitp: t.emplace_back(InstructionToken, "waitp"); break;
+    case VuLowerOp::Waitq:
+      t.emplace_back(InstructionToken, "waitq");
+      break;
+    case VuLowerOp::Waitp:
+      t.emplace_back(InstructionToken, "waitp");
+      break;
     case VuLowerOp::Rnext:
     case VuLowerOp::Rget:
       t.emplace_back(InstructionToken, std::string(l.op == VuLowerOp::Rnext ? "rnext" : "rget") + ds);
@@ -492,9 +598,12 @@ void format_lower(const VuLowerInsn& l, std::vector<InstructionTextToken>& t) {
     case VuLowerOp::Iblez:
     case VuLowerOp::Ibgez: {
       const char* m = "ibltz";
-      if (l.op == VuLowerOp::Ibgtz) m = "ibgtz";
-      else if (l.op == VuLowerOp::Iblez) m = "iblez";
-      else if (l.op == VuLowerOp::Ibgez) m = "ibgez";
+      if (l.op == VuLowerOp::Ibgtz)
+        m = "ibgtz";
+      else if (l.op == VuLowerOp::Iblez)
+        m = "iblez";
+      else if (l.op == VuLowerOp::Ibgez)
+        m = "ibgez";
       t.emplace_back(InstructionToken, m);
       t.emplace_back(TextToken, " ");
       tok_vi(t, l.is);
@@ -520,19 +629,45 @@ void format_lower(const VuLowerInsn& l, std::vector<InstructionTextToken>& t) {
       t.emplace_back(TextToken, " ");
       tok_vi(t, l.is);
       break;
-    case VuLowerOp::Esadd: emit_efu_vec("esadd"); break;
-    case VuLowerOp::Ersadd: emit_efu_vec("ersadd"); break;
-    case VuLowerOp::Eleng: emit_efu_vec("eleng"); break;
-    case VuLowerOp::Erleng: emit_efu_vec("erleng"); break;
-    case VuLowerOp::Eatanxy: emit_efu_vec("eatanxy"); break;
-    case VuLowerOp::Eatanxz: emit_efu_vec("eatanxz"); break;
-    case VuLowerOp::Esum: emit_efu_vec("esum"); break;
-    case VuLowerOp::Esqrt: emit_efu_scalar("esqrt"); break;
-    case VuLowerOp::Ersqrt: emit_efu_scalar("ersqrt"); break;
-    case VuLowerOp::Ercpr: emit_efu_scalar("ercpr"); break;
-    case VuLowerOp::Esin: emit_efu_scalar("esin"); break;
-    case VuLowerOp::Eatan: emit_efu_scalar("eatan"); break;
-    case VuLowerOp::Eexp: emit_efu_scalar("eexp"); break;
+    case VuLowerOp::Esadd:
+      emit_efu_vec("esadd");
+      break;
+    case VuLowerOp::Ersadd:
+      emit_efu_vec("ersadd");
+      break;
+    case VuLowerOp::Eleng:
+      emit_efu_vec("eleng");
+      break;
+    case VuLowerOp::Erleng:
+      emit_efu_vec("erleng");
+      break;
+    case VuLowerOp::Eatanxy:
+      emit_efu_vec("eatanxy");
+      break;
+    case VuLowerOp::Eatanxz:
+      emit_efu_vec("eatanxz");
+      break;
+    case VuLowerOp::Esum:
+      emit_efu_vec("esum");
+      break;
+    case VuLowerOp::Esqrt:
+      emit_efu_scalar("esqrt");
+      break;
+    case VuLowerOp::Ersqrt:
+      emit_efu_scalar("ersqrt");
+      break;
+    case VuLowerOp::Ercpr:
+      emit_efu_scalar("ercpr");
+      break;
+    case VuLowerOp::Esin:
+      emit_efu_scalar("esin");
+      break;
+    case VuLowerOp::Eatan:
+      emit_efu_scalar("eatan");
+      break;
+    case VuLowerOp::Eexp:
+      emit_efu_scalar("eexp");
+      break;
     default:
       t.emplace_back(InstructionToken, "?lower");
       break;
@@ -541,8 +676,7 @@ void format_lower(const VuLowerInsn& l, std::vector<InstructionTextToken>& t) {
 
 }  // namespace
 
-void format_vu_packet(const VuPacket& pkt, const VuFnCtx* fn_ctx,
-                      std::vector<InstructionTextToken>& tokens) {
+void format_vu_packet(const VuPacket& pkt, const VuFnCtx* fn_ctx, std::vector<InstructionTextToken>& tokens) {
   format_upper(pkt.upper, tokens);
   tokens.emplace_back(TextToken, " | ");
   format_lower(pkt.lower, tokens);

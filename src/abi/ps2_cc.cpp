@@ -1,10 +1,9 @@
 #include "abi/ps2_cc.hpp"
 
 #include <algorithm>
-#include <array>
-#include <set>
 #include <vector>
 
+#include "abi/abi_common.hpp"
 #include "mips/mips_types.hpp"
 #include "vu/vu_types.hpp"
 
@@ -14,52 +13,6 @@ using namespace ps2psp::mips;
 namespace ps2psp::abi {
 
 namespace {
-
-constexpr std::array<uint32_t, 8> kEeIntArgs = {
-    REG_A0, REG_A1, REG_A2, REG_A3, REG_T0, REG_T1, REG_T2, REG_T3,
-};
-constexpr std::array<uint32_t, 8> kEeFloatArgs = {
-    REG_F0 + 12, REG_F0 + 13, REG_F0 + 14, REG_F0 + 15,
-    REG_F0 + 16, REG_F0 + 17, REG_F0 + 18, REG_F0 + 19,
-};
-
-Ref<Type> resolve_named(BinaryView* view, Ref<Type> t) {
-  std::set<std::string> seen;
-  while (t && t->GetClass() == NamedTypeReferenceClass && view) {
-    auto ntr = t->GetNamedTypeReference();
-    if (!ntr) break;
-    const std::string key = ntr->GetTypeId().empty() ? ntr->GetName().GetString() : ntr->GetTypeId();
-    if (!seen.insert(key).second) break;
-    auto d = t->DerefNamedTypeReference(view);
-    if (!d) break;
-    t = d;
-  }
-  return t;
-}
-
-bool is_f32_scalar(BinaryView* view, Ref<Type> t) {
-  t = resolve_named(view, std::move(t));
-  return t && t->IsFloat() && t->GetWidth() == 4;
-}
-
-RegisterValue query_gp_metadata(Function* func) {
-  RegisterValue rv;
-  if (!func) return rv;
-  Ref<BinaryView> bv = func->GetView();
-  if (!bv) return rv;
-  Ref<Metadata> md = bv->QueryMetadata("ps2psp.gp");
-  if (md && md->IsUnsignedInteger()) {
-    rv.state = ConstantPointerValue;
-    rv.value = static_cast<int64_t>(md->GetUnsignedInteger());
-  }
-  return rv;
-}
-
-int64_t align_up(int64_t v, int64_t a) {
-  if (a <= 1) return v;
-  const int64_t r = v % a;
-  return r ? (v + (a - r)) : v;
-}
 
 // ---------------------------------------------------------------------------
 // 1. PS2 EE EABI64 (commercial Sony default) and N32 (modern ps2sdk EF_MIPS_ABI2)
@@ -71,14 +24,12 @@ class Ps2EeCallingConvention final : public CallingConvention {
 
   std::vector<uint32_t> GetCallerSavedRegisters() override {
     std::vector<uint32_t> r = {
-        REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3,
-        REG_T0, REG_T1, REG_T2, REG_T3, REG_T4, REG_T5, REG_T6, REG_T7,
-        REG_T8, REG_T9, REG_RA, REG_LO, REG_HI, REG_LO1, REG_HI1, REG_SA, REG_FACC,
-        gpr_hi(REG_AT), gpr_hi(REG_V0), gpr_hi(REG_V1),
-        gpr_hi(REG_A0), gpr_hi(REG_A1), gpr_hi(REG_A2), gpr_hi(REG_A3),
-        gpr_hi(REG_T0), gpr_hi(REG_T1), gpr_hi(REG_T2), gpr_hi(REG_T3),
-        gpr_hi(REG_T4), gpr_hi(REG_T5), gpr_hi(REG_T6), gpr_hi(REG_T7),
-        gpr_hi(REG_T8), gpr_hi(REG_T9), gpr_hi(REG_RA),
+        REG_AT,         REG_V0,         REG_V1,         REG_A0,         REG_A1,         REG_A2,         REG_A3,
+        REG_T0,         REG_T1,         REG_T2,         REG_T3,         REG_T4,         REG_T5,         REG_T6,
+        REG_T7,         REG_T8,         REG_T9,         REG_RA,         REG_LO,         REG_HI,         REG_LO1,
+        REG_HI1,        REG_SA,         REG_FACC,       gpr_hi(REG_AT), gpr_hi(REG_V0), gpr_hi(REG_V1), gpr_hi(REG_A0),
+        gpr_hi(REG_A1), gpr_hi(REG_A2), gpr_hi(REG_A3), gpr_hi(REG_T0), gpr_hi(REG_T1), gpr_hi(REG_T2), gpr_hi(REG_T3),
+        gpr_hi(REG_T4), gpr_hi(REG_T5), gpr_hi(REG_T6), gpr_hi(REG_T7), gpr_hi(REG_T8), gpr_hi(REG_T9), gpr_hi(REG_RA),
     };
     for (uint32_t f = 0; f < 20; ++f) r.push_back(fpr_reg(f));
     if (m_n32) {
@@ -90,11 +41,10 @@ class Ps2EeCallingConvention final : public CallingConvention {
 
   std::vector<uint32_t> GetCalleeSavedRegisters() override {
     std::vector<uint32_t> r = {
-        REG_S0, REG_S1, REG_S2, REG_S3, REG_S4, REG_S5, REG_S6, REG_S7,
-        REG_FP, REG_SP, REG_GP,
-        gpr_hi(REG_S0), gpr_hi(REG_S1), gpr_hi(REG_S2), gpr_hi(REG_S3),
-        gpr_hi(REG_S4), gpr_hi(REG_S5), gpr_hi(REG_S6), gpr_hi(REG_S7),
-        gpr_hi(REG_FP), gpr_hi(REG_SP), gpr_hi(REG_GP),
+        REG_S0,         REG_S1,         REG_S2,         REG_S3,         REG_S4,         REG_S5,
+        REG_S6,         REG_S7,         REG_FP,         REG_SP,         REG_GP,         gpr_hi(REG_S0),
+        gpr_hi(REG_S1), gpr_hi(REG_S2), gpr_hi(REG_S3), gpr_hi(REG_S4), gpr_hi(REG_S5), gpr_hi(REG_S6),
+        gpr_hi(REG_S7), gpr_hi(REG_FP), gpr_hi(REG_SP), gpr_hi(REG_GP),
     };
     if (m_n32) {
       for (uint32_t f = 20; f <= 30; f += 2) r.push_back(fpr_reg(f));
@@ -105,11 +55,9 @@ class Ps2EeCallingConvention final : public CallingConvention {
     return r;
   }
 
-  std::vector<uint32_t> GetIntegerArgumentRegisters() override {
-    return {kEeIntArgs.begin(), kEeIntArgs.end()};
-  }
+  std::vector<uint32_t> GetIntegerArgumentRegisters() override { return {kMips8IntArgs.begin(), kMips8IntArgs.end()}; }
   std::vector<uint32_t> GetFloatArgumentRegisters() override {
-    return {kEeFloatArgs.begin(), kEeFloatArgs.end()};
+    return {kMips8FloatArgs.begin(), kMips8FloatArgs.end()};
   }
   bool AreArgumentRegistersSharedIndex() override { return m_n32; }
   bool IsStackReservedForArgumentRegisters() override { return false; }
@@ -172,9 +120,7 @@ class Ps2EeCallingConvention final : public CallingConvention {
       if (m_n32) ++fc;
     }
 
-    auto reg_allowed = [&](uint32_t r) {
-      return !permittedRegs.has_value() || permittedRegs->contains(r);
-    };
+    auto reg_allowed = [&](uint32_t r) { return !permittedRegs.has_value() || permittedRegs->contains(r); };
 
     for (const auto& p : params) {
       auto t = resolve_named(view, p.type.GetValue());
@@ -182,8 +128,8 @@ class Ps2EeCallingConvention final : public CallingConvention {
       const size_t align = t ? std::clamp<size_t>(t->GetAlignment(), 8, 16) : 8;
 
       if (is_f32_scalar(view, t)) {
-        if (fc < kEeFloatArgs.size() && reg_allowed(kEeFloatArgs[fc])) {
-          locs.emplace_back(Variable::Register(kEeFloatArgs[fc]));
+        if (fc < kMips8FloatArgs.size() && reg_allowed(kMips8FloatArgs[fc])) {
+          locs.emplace_back(Variable::Register(kMips8FloatArgs[fc]));
           ++fc;
           if (m_n32) ic = std::max(ic, fc);
           continue;
@@ -196,8 +142,8 @@ class Ps2EeCallingConvention final : public CallingConvention {
 
       if (w <= 8) {
         // 1-8B int, ptr, or 8B soft-float double -> single 64-bit GPR!
-        if (ic < kEeIntArgs.size() && reg_allowed(kEeIntArgs[ic])) {
-          locs.emplace_back(Variable::Register(kEeIntArgs[ic]));
+        if (ic < kMips8IntArgs.size() && reg_allowed(kMips8IntArgs[ic])) {
+          locs.emplace_back(Variable::Register(kMips8IntArgs[ic]));
           ++ic;
           if (m_n32) fc = std::max(fc, ic);
           continue;
@@ -210,8 +156,8 @@ class Ps2EeCallingConvention final : public CallingConvention {
 
       if (w <= 16) {
         // 16B quadword (u_long128): single 128-bit GPR pair {r, r_hi}!
-        if (ic < kEeIntArgs.size() && reg_allowed(kEeIntArgs[ic]) && reg_allowed(gpr_hi(kEeIntArgs[ic]))) {
-          const uint32_t r = kEeIntArgs[ic];
+        if (ic < kMips8IntArgs.size() && reg_allowed(kMips8IntArgs[ic]) && reg_allowed(gpr_hi(kMips8IntArgs[ic]))) {
+          const uint32_t r = kMips8IntArgs[ic];
           locs.emplace_back(std::vector<ValueLocationComponent>{
               ValueLocationComponent(Variable::Register(r), 0, 8),
               ValueLocationComponent(Variable::Register(gpr_hi(r)), 8, 8),
@@ -227,8 +173,8 @@ class Ps2EeCallingConvention final : public CallingConvention {
       }
 
       // >16B aggregate passed indirectly by pointer in GPR/stack
-      if (ic < kEeIntArgs.size() && reg_allowed(kEeIntArgs[ic])) {
-        locs.emplace_back(Variable::Register(kEeIntArgs[ic]), true);
+      if (ic < kMips8IntArgs.size() && reg_allowed(kMips8IntArgs[ic])) {
+        locs.emplace_back(Variable::Register(kMips8IntArgs[ic]), true);
         ++ic;
         if (m_n32) fc = std::max(fc, ic);
       } else {
@@ -255,26 +201,22 @@ class Ps2EeSyscallConvention final : public CallingConvention {
 
   std::vector<uint32_t> GetCallerSavedRegisters() override {
     std::vector<uint32_t> r = {
-        REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3,
-        REG_T0, REG_T1, REG_T2, REG_T3, REG_T4, REG_T5, REG_T6, REG_T7,
-        REG_T8, REG_T9, REG_LO, REG_HI, REG_LO1, REG_HI1, REG_SA, REG_FACC,
-        REG_SYSCALL_NUM,
-        gpr_hi(REG_AT), gpr_hi(REG_V0), gpr_hi(REG_V1),
-        gpr_hi(REG_A0), gpr_hi(REG_A1), gpr_hi(REG_A2), gpr_hi(REG_A3),
-        gpr_hi(REG_T0), gpr_hi(REG_T1), gpr_hi(REG_T2), gpr_hi(REG_T3),
-        gpr_hi(REG_T4), gpr_hi(REG_T5), gpr_hi(REG_T6), gpr_hi(REG_T7),
-        gpr_hi(REG_T8), gpr_hi(REG_T9),
+        REG_AT,         REG_V0,         REG_V1,          REG_A0,         REG_A1,         REG_A2,         REG_A3,
+        REG_T0,         REG_T1,         REG_T2,          REG_T3,         REG_T4,         REG_T5,         REG_T6,
+        REG_T7,         REG_T8,         REG_T9,          REG_LO,         REG_HI,         REG_LO1,        REG_HI1,
+        REG_SA,         REG_FACC,       REG_SYSCALL_NUM, gpr_hi(REG_AT), gpr_hi(REG_V0), gpr_hi(REG_V1), gpr_hi(REG_A0),
+        gpr_hi(REG_A1), gpr_hi(REG_A2), gpr_hi(REG_A3),  gpr_hi(REG_T0), gpr_hi(REG_T1), gpr_hi(REG_T2), gpr_hi(REG_T3),
+        gpr_hi(REG_T4), gpr_hi(REG_T5), gpr_hi(REG_T6),  gpr_hi(REG_T7), gpr_hi(REG_T8), gpr_hi(REG_T9),
     };
     for (uint32_t f = 0; f < 20; ++f) r.push_back(fpr_reg(f));
     return r;
   }
   std::vector<uint32_t> GetCalleeSavedRegisters() override {
     std::vector<uint32_t> r = {
-        REG_S0, REG_S1, REG_S2, REG_S3, REG_S4, REG_S5, REG_S6, REG_S7,
-        REG_FP, REG_SP, REG_GP, REG_RA,
-        gpr_hi(REG_S0), gpr_hi(REG_S1), gpr_hi(REG_S2), gpr_hi(REG_S3),
-        gpr_hi(REG_S4), gpr_hi(REG_S5), gpr_hi(REG_S6), gpr_hi(REG_S7),
-        gpr_hi(REG_FP), gpr_hi(REG_SP), gpr_hi(REG_GP), gpr_hi(REG_RA),
+        REG_S0,         REG_S1,         REG_S2,         REG_S3,         REG_S4,         REG_S5,
+        REG_S6,         REG_S7,         REG_FP,         REG_SP,         REG_GP,         REG_RA,
+        gpr_hi(REG_S0), gpr_hi(REG_S1), gpr_hi(REG_S2), gpr_hi(REG_S3), gpr_hi(REG_S4), gpr_hi(REG_S5),
+        gpr_hi(REG_S6), gpr_hi(REG_S7), gpr_hi(REG_FP), gpr_hi(REG_SP), gpr_hi(REG_GP), gpr_hi(REG_RA),
     };
     for (uint32_t f = 20; f <= 31; ++f) r.push_back(fpr_reg(f));
     return r;
@@ -295,9 +237,8 @@ class Ps2IopO32Convention final : public CallingConvention {
 
   std::vector<uint32_t> GetCallerSavedRegisters() override {
     return {
-        REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3,
-        REG_T0, REG_T1, REG_T2, REG_T3, REG_T4, REG_T5, REG_T6, REG_T7,
-        REG_T8, REG_T9, REG_RA, REG_LO, REG_HI,
+        REG_AT, REG_V0, REG_V1, REG_A0, REG_A1, REG_A2, REG_A3, REG_T0, REG_T1, REG_T2,
+        REG_T3, REG_T4, REG_T5, REG_T6, REG_T7, REG_T8, REG_T9, REG_RA, REG_LO, REG_HI,
     };
   }
   std::vector<uint32_t> GetCalleeSavedRegisters() override {
@@ -339,9 +280,7 @@ class Ps2VuCallConvention final : public CallingConvention {
     return r;
   }
 
-  std::vector<uint32_t> GetCalleeSavedRegisters() override {
-    return {vu::VU_REG_DATA_BASE, vu::VU_REG_SP};
-  }
+  std::vector<uint32_t> GetCalleeSavedRegisters() override { return {vu::VU_REG_DATA_BASE, vu::VU_REG_SP}; }
 
   std::vector<uint32_t> GetIntegerArgumentRegisters() override {
     return {vu::vi_reg(1), vu::vi_reg(2), vu::vi_reg(3), vu::vi_reg(4), vu::vi_reg(5), vu::vi_reg(6)};
@@ -358,8 +297,8 @@ class Ps2VuCallConvention final : public CallingConvention {
   uint32_t GetFloatReturnValueRegister() override { return vu::vf_reg(1, 0); }
 
   std::vector<uint32_t> GetImplicitlyDefinedRegisters() override {
-    return {vu::vi_reg(0), vu::vf_reg(0, 0), vu::vf_reg(0, 1), vu::vf_reg(0, 2), vu::vf_reg(0, 3),
-            vu::VU_REG_DATA_BASE};
+    return {vu::vi_reg(0),    vu::vf_reg(0, 0), vu::vf_reg(0, 1),
+            vu::vf_reg(0, 2), vu::vf_reg(0, 3), vu::VU_REG_DATA_BASE};
   }
 
   RegisterValue GetIncomingRegisterValue(uint32_t reg, Function* func) override {

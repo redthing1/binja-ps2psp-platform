@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -65,6 +66,11 @@ enum VuIntrinsic : uint32_t {
   VU_INTRIN_ESIN,
   VU_INTRIN_EATAN,
   VU_INTRIN_EEXP,
+  VU_INTRIN_HALT_VF1,
+  VU_INTRIN_HALT_VF2,
+  VU_INTRIN_HALT_VF3,
+  VU_INTRIN_HALT_VF4,
+  VU_INTRIN_HALT_VI,
 };
 
 constexpr uint64_t vu_mem_mask(uint64_t addr) {
@@ -78,24 +84,64 @@ constexpr uint64_t vu_mem_mask(uint64_t addr) {
 enum class VuUpperOp : uint8_t {
   Invalid = 0,
   Nop,
-  Add, AddBc, AddI, AddQ,
-  Sub, SubBc, SubI, SubQ,
-  Mul, MulBc, MulI, MulQ,
-  Madd, MaddBc, MaddI, MaddQ,
-  Msub, MsubBc, MsubI, MsubQ,
-  Max, MaxBc, MaxI,
-  Mini, MiniBc, MiniI,
+  Add,
+  AddBc,
+  AddI,
+  AddQ,
+  Sub,
+  SubBc,
+  SubI,
+  SubQ,
+  Mul,
+  MulBc,
+  MulI,
+  MulQ,
+  Madd,
+  MaddBc,
+  MaddI,
+  MaddQ,
+  Msub,
+  MsubBc,
+  MsubI,
+  MsubQ,
+  Max,
+  MaxBc,
+  MaxI,
+  Mini,
+  MiniBc,
+  MiniI,
   Opmsub,
-  Adda, AddaBc, AddaI, AddaQ,
-  Suba, SubaBc, SubaI, SubaQ,
-  Mula, MulaBc, MulaI, MulaQ,
-  Madda, MaddaBc, MaddaI, MaddaQ,
-  Msuba, MsubaBc, MsubaI, MsubaQ,
+  Adda,
+  AddaBc,
+  AddaI,
+  AddaQ,
+  Suba,
+  SubaBc,
+  SubaI,
+  SubaQ,
+  Mula,
+  MulaBc,
+  MulaI,
+  MulaQ,
+  Madda,
+  MaddaBc,
+  MaddaI,
+  MaddaQ,
+  Msuba,
+  MsubaBc,
+  MsubaI,
+  MsubaQ,
   Opmula,
   Abs,
   Clipw,
-  Itof0, Itof4, Itof12, Itof15,
-  Ftoi0, Ftoi4, Ftoi12, Ftoi15,
+  Itof0,
+  Itof4,
+  Itof12,
+  Itof15,
+  Ftoi0,
+  Ftoi4,
+  Ftoi12,
+  Ftoi15,
 };
 
 // ---------------------------------------------------------------------------
@@ -106,31 +152,82 @@ enum class VuLowerOp : uint8_t {
   Nop,
   Loi,  // Upper I-bit set: lower word is raw 32-bit float immediate for I register
   // Vector move/rotate/transfer
-  Move, Mr32, Mfir, Mtir,
+  Move,
+  Mr32,
+  Mfir,
+  Mtir,
   // Memory loads / stores (VU data memory, 16-byte quadword addressed)
-  Lq, Lqi, Lqd,
-  Sq, Sqi, Sqd,
-  Ilw, Ilwr,
-  Isw, Iswr,
+  Lq,
+  Lqi,
+  Lqd,
+  Sq,
+  Sqi,
+  Sqd,
+  Ilw,
+  Ilwr,
+  Isw,
+  Iswr,
   // Integer ALU
-  Iadd, Isub, Iaddi, Iaddiu, Isubiu, Iand, Ior,
+  Iadd,
+  Isub,
+  Iaddi,
+  Iaddiu,
+  Isubiu,
+  Iand,
+  Ior,
   // FDIV / Q register
-  Div, Sqrt, Rsqrt, Waitq,
+  Div,
+  Sqrt,
+  Rsqrt,
+  Waitq,
   // PRNG / R register
-  Rnext, Rget, Rinit, Rxor,
+  Rnext,
+  Rget,
+  Rinit,
+  Rxor,
   // Flag tests / sets
-  Fceq, Fcset, Fcand, Fcor, Fcget,
-  Fseq, Fsset, Fsand, Fsor,
-  Fmeq, Fmand, Fmor,
+  Fceq,
+  Fcset,
+  Fcand,
+  Fcor,
+  Fcget,
+  Fseq,
+  Fsset,
+  Fsand,
+  Fsor,
+  Fmeq,
+  Fmand,
+  Fmor,
   // Branches (1-packet delay slot)
-  B, Bal, Jr, Jalr,
-  Ibeq, Ibne, Ibltz, Ibgtz, Iblez, Ibgez,
+  B,
+  Bal,
+  Jr,
+  Jalr,
+  Ibeq,
+  Ibne,
+  Ibltz,
+  Ibgtz,
+  Iblez,
+  Ibgez,
   // VU1 / VIF / GIF / EFU
-  Mfp, Xtop, Xitop, Xgkick, Waitp,
-  Esadd, Ersadd, Eleng, Erleng,
-  Eatanxy, Eatanxz, Esum,
-  Esqrt, Ersqrt, Ercpr,
-  Esin, Eatan, Eexp,
+  Mfp,
+  Xtop,
+  Xitop,
+  Xgkick,
+  Waitp,
+  Esadd,
+  Ersadd,
+  Eleng,
+  Erleng,
+  Eatanxy,
+  Eatanxz,
+  Esum,
+  Esqrt,
+  Ersqrt,
+  Ercpr,
+  Esin,
+  Eatan,
+  Eexp,
 };
 
 enum class VuBranchKind : uint8_t {
@@ -145,12 +242,11 @@ enum class VuBranchKind : uint8_t {
 
 struct VuUpperInsn {
   VuUpperOp op = VuUpperOp::Invalid;
-  uint32_t raw = 0;
   uint8_t dest = 0;  // 4-bit xyzw mask (bit 3=x, 2=y, 1=z, 0=w)
   uint8_t fd = 0;
   uint8_t fs = 0;
   uint8_t ft = 0;
-  uint8_t bc = 0;    // broadcast lane 0..3
+  uint8_t bc = 0;  // broadcast lane 0..3
   bool i_bit = false;
   bool e_bit = false;
   bool m_bit = false;
@@ -160,15 +256,14 @@ struct VuUpperInsn {
 
 struct VuLowerInsn {
   VuLowerOp op = VuLowerOp::Invalid;
-  uint32_t raw = 0;
-  uint8_t dest = 0;  // 4-bit xyzw mask
-  uint8_t id = 0;    // integer rd
-  uint8_t is = 0;    // integer/vector rs
-  uint8_t it = 0;    // integer/vector rt
-  uint8_t fsf = 0;   // source field 0..3 (bits 22:21)
-  uint8_t ftf = 0;   // target field 0..3 (bits 24:23)
-  int32_t simm = 0;  // signed 5-bit (iaddi) or 11-bit (lq/sq/ilw/isw/branch)
-  uint32_t uimm = 0; // unsigned 12-bit (fs*), 15-bit (iaddiu/isubiu), 24-bit (fc*)
+  uint8_t dest = 0;   // 4-bit xyzw mask
+  uint8_t id = 0;     // integer rd
+  uint8_t is = 0;     // integer/vector rs
+  uint8_t it = 0;     // integer/vector rt
+  uint8_t fsf = 0;    // source field 0..3 (bits 22:21)
+  uint8_t ftf = 0;    // target field 0..3 (bits 24:23)
+  int32_t simm = 0;   // signed 5-bit (iaddi) or 11-bit (lq/sq/ilw/isw/branch)
+  uint32_t uimm = 0;  // unsigned 12-bit (fs*), 15-bit (iaddiu/isubiu), 24-bit (fc*)
   uint64_t target = 0;
   VuBranchKind branch_kind = VuBranchKind::None;
 };
@@ -193,6 +288,11 @@ struct VuFnCtx {
   // Whether any packet in this function reads/writes MAC or Status flags.
   bool uses_mac_flags = false;
   bool uses_status_flags = false;
+  // Register-output kernel tracking: when a function halts via [E] with no memory store/XGKICK/call sink,
+  // record terminal unconsumed VF lanes and VI registers so HLIL preserves the computed register outputs.
+  bool has_sink = false;
+  std::array<uint8_t, 32> halt_out_vf = {};
+  uint16_t halt_out_vi = 0;
 };
 
 inline uint64_t vu_effective_mem_mask(uint64_t addr, const VuFnCtx* fn_ctx) {
@@ -213,6 +313,19 @@ bool vu_upper_writes_vf(const VuUpperInsn& upper, uint8_t& out_vf);
 
 // Returns true if this lower op writes a VF register (and sets out_vf to 0..31).
 bool vu_lower_writes_vf(const VuLowerInsn& lower, uint8_t& out_vf);
+
+inline bool vu_lower_reads_mac(VuLowerOp op) {
+  return op == VuLowerOp::Fmand || op == VuLowerOp::Fmor || op == VuLowerOp::Fmeq;
+}
+
+inline bool vu_lower_reads_status(VuLowerOp op) {
+  return op == VuLowerOp::Fsand || op == VuLowerOp::Fsor || op == VuLowerOp::Fseq || op == VuLowerOp::Fsset;
+}
+
+// Compute 4-bit xyzw lane mask of `vf` read by an upper or lower instruction.
+uint8_t vu_upper_read_vf_mask(const VuUpperInsn& upper, uint8_t vf);
+uint8_t vu_lower_read_vf_mask(const VuLowerInsn& lower, uint8_t vf);
+uint16_t vu_lower_read_vi_mask(const VuLowerInsn& lower);
 
 void format_vu_packet(const VuPacket& pkt, const VuFnCtx* fn_ctx,
                       std::vector<BinaryNinja::InstructionTextToken>& tokens);
