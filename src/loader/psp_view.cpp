@@ -565,6 +565,18 @@ bool populate_psp_view(BinaryView* view, bool clear_existing, uint64_t& out_entr
 
   data::apply_mmio_table(view, data::psp_mmio_begin(), data::psp_mmio_end());
 
+  // Import core PSP typedefs into view so HLIL ConstantRenderers (SceResult, PspGeCmd) preserve NamedTypeReference.
+  if (auto libs = plat->GetTypeLibrariesByName("psp-sdk"); !libs.empty()) {
+    for (const char* tname : {"SceResult", "PspGeCmd", "SceUID", "SceSize", "SceMode", "SceModuleInfo"}) {
+      QualifiedName qn(tname);
+      if (!view->GetTypeByName(qn)) {
+        if (Ref<Type> t = libs[0]->GetNamedType(qn)) {
+          view->DefineType(Type::GenerateAutoTypeId("ps2psp", qn), qn, t);
+        }
+      }
+    }
+  }
+
   uint64_t modinfo_vaddr = 0;
   if (mod.valid) {
     if (const auto* msh = elf.find_section(".rodata.sceModuleInfo"); msh && msh->sh_addr != 0) {

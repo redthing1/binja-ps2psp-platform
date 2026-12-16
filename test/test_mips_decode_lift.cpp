@@ -362,3 +362,27 @@ TEST_CASE("R5900 VU0 COP2 Macro decodes and lifts lqc2/sqc2, qmfc2, vf0 const, v
   CHECK(saw_clipw);
   CHECK(store_count == 4);
 }
+
+TEST_CASE("standalone GetInstructionLowLevelIL tolerates functionless LowLevelILFunction (linear sweep guard)") {
+  auto ee = Architecture::GetByName("ps2-r5900");
+  auto vu = Architecture::GetByName("ps2-vu");
+  REQUIRE(ee && vu);
+
+  // j 0x00100020 (triggers emit_jump_to_target)
+  const uint32_t j_word = (0x02u << 26) | (0x00100020u >> 2);
+  const uint8_t j_bytes[4] = {
+      static_cast<uint8_t>(j_word & 0xFFu),
+      static_cast<uint8_t>((j_word >> 8) & 0xFFu),
+      static_cast<uint8_t>((j_word >> 16) & 0xFFu),
+      static_cast<uint8_t>((j_word >> 24) & 0xFFu),
+  };
+  Ref<LowLevelILFunction> bare_il = new LowLevelILFunction(ee, nullptr);
+  size_t len = sizeof(j_bytes);
+  CHECK(ee->GetInstructionLowLevelIL(j_bytes, 0x00100000, len, *bare_il));
+
+  // VU unconditional branch `b +4 | nop`
+  const uint8_t vu_b[8] = {0x04, 0x00, 0x00, 0x40, 0xFF, 0x02, 0x00, 0x00};
+  Ref<LowLevelILFunction> bare_vu_il = new LowLevelILFunction(vu, nullptr);
+  size_t vlen = sizeof(vu_b);
+  CHECK(vu->GetInstructionLowLevelIL(vu_b, 0x0000, vlen, *bare_vu_il));
+}

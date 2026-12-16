@@ -103,8 +103,19 @@ ExprId branch_cond_expr(MipsProfile profile, const MipsInsn& insn, LowLevelILFun
   }
 }
 
+BNLowLevelILLabel* safe_label_for_addr(LowLevelILFunction& il, uint64_t target) {
+  Ref<Architecture> arch = il.GetArchitecture();
+  return arch ? il.GetLabelForAddress(arch, target) : nullptr;
+}
+
+void safe_set_cur_addr(LowLevelILFunction& il, uint64_t addr) {
+  if (Ref<Architecture> arch = il.GetArchitecture()) {
+    il.SetCurrentAddress(arch, addr);
+  }
+}
+
 void emit_jump_to_target(LowLevelILFunction& il, uint64_t target) {
-  BNLowLevelILLabel* lbl = il.GetLabelForAddress(il.GetArchitecture(), target);
+  BNLowLevelILLabel* lbl = safe_label_for_addr(il, target);
   if (lbl) {
     il.AddInstruction(il.Goto(*lbl));
   } else {
@@ -985,9 +996,9 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
 
   auto emit_delay = [&]() {
     if (delay && delay->op != MipsOp::Nop) {
-      il.SetCurrentAddress(il.GetArchitecture(), delay_addr);
+      safe_set_cur_addr(il, delay_addr);
       lift_mips_insn(ctx, *delay, delay_addr, il);
-      il.SetCurrentAddress(il.GetArchitecture(), branch_addr);
+      safe_set_cur_addr(il, branch_addr);
     }
   };
 
@@ -1039,7 +1050,7 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
     if (br.branch_likely) {
       // Branch-likely: delay slot executes ONLY when taken, NULLIFIED when not taken!
       LowLevelILLabel taken_lbl, not_taken_lbl;
-      BNLowLevelILLabel* false_existing = il.GetLabelForAddress(il.GetArchitecture(), fallthrough);
+      BNLowLevelILLabel* false_existing = safe_label_for_addr(il, fallthrough);
       il.AddInstruction(il.If(cond_expr, taken_lbl, false_existing ? *false_existing : not_taken_lbl));
       il.MarkLabel(taken_lbl);
       emit_delay();
@@ -1061,8 +1072,8 @@ bool lift_mips_branch_with_delay(const LiftContext& ctx, const MipsInsn& br, uin
     il.AddInstruction(il.SetRegister(1, cond_tmp, il.BoolToInt(1, cond_expr)));
     emit_delay();
     LowLevelILLabel taken_lbl, not_taken_lbl;
-    BNLowLevelILLabel* true_existing = (!is_call) ? il.GetLabelForAddress(il.GetArchitecture(), br.target) : nullptr;
-    BNLowLevelILLabel* false_existing = il.GetLabelForAddress(il.GetArchitecture(), fallthrough);
+    BNLowLevelILLabel* true_existing = (!is_call) ? safe_label_for_addr(il, br.target) : nullptr;
+    BNLowLevelILLabel* false_existing = safe_label_for_addr(il, fallthrough);
     il.AddInstruction(il.If(il.CompareNotEqual(1, il.Register(1, cond_tmp), il.Const(1, 0)),
                             true_existing ? *true_existing : taken_lbl,
                             false_existing ? *false_existing : not_taken_lbl));

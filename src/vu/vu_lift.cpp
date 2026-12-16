@@ -71,8 +71,19 @@ bool lane_enabled(uint8_t dest, uint8_t lane) {
   return (dest & (8u >> (lane & 3u))) != 0;
 }
 
+BNLowLevelILLabel* safe_label_for_addr(LowLevelILFunction& il, uint64_t target) {
+  Ref<Architecture> arch = il.GetArchitecture();
+  return arch ? il.GetLabelForAddress(arch, target) : nullptr;
+}
+
+void safe_set_cur_addr(LowLevelILFunction& il, uint64_t addr) {
+  if (Ref<Architecture> arch = il.GetArchitecture()) {
+    il.SetCurrentAddress(arch, addr);
+  }
+}
+
 void emit_jump_to_target(LowLevelILFunction& il, uint64_t target) {
-  BNLowLevelILLabel* existing = il.GetLabelForAddress(il.GetArchitecture(), target);
+  BNLowLevelILLabel* existing = safe_label_for_addr(il, target);
   if (existing) {
     il.AddInstruction(il.Goto(*existing));
   } else {
@@ -918,9 +929,9 @@ bool lift_vu_packet_with_delay(const VuPacket& pkt, const VuPacket* delay_pkt, c
 
   auto emit_delay = [&]() {
     if (!delay_pkt) return;
-    il.SetCurrentAddress(il.GetArchitecture(), delay_pkt->addr);
+    safe_set_cur_addr(il, delay_pkt->addr);
     lift_nonbranch_body(*delay_pkt, fn_ctx, il);
-    il.SetCurrentAddress(il.GetArchitecture(), pkt.addr);
+    safe_set_cur_addr(il, pkt.addr);
   };
 
   // E-bit microprogram halt: execute current packet body, execute 1 delay packet, then return!
@@ -988,8 +999,8 @@ bool lift_vu_packet_with_delay(const VuPacket& pkt, const VuPacket* delay_pkt, c
       lift_nonbranch_body(pkt, fn_ctx, il);
       emit_delay();
       LowLevelILLabel taken_lbl, not_taken_lbl;
-      BNLowLevelILLabel* true_existing = il.GetLabelForAddress(il.GetArchitecture(), pkt.effective_target);
-      BNLowLevelILLabel* false_existing = il.GetLabelForAddress(il.GetArchitecture(), fallthrough);
+      BNLowLevelILLabel* true_existing = safe_label_for_addr(il, pkt.effective_target);
+      BNLowLevelILLabel* false_existing = safe_label_for_addr(il, fallthrough);
       il.AddInstruction(il.If(il.CompareNotEqual(1, il.Register(1, kTempBranchCond), il.Const(1, 0)),
                               true_existing ? *true_existing : taken_lbl,
                               false_existing ? *false_existing : not_taken_lbl));

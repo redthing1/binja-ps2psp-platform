@@ -267,6 +267,18 @@ bool populate_ps2_ee_view(BinaryView* view, bool clear_existing, uint64_t& out_e
 
   data::apply_mmio_table(view, data::ps2_ee_mmio_begin(), data::ps2_ee_mmio_end());
 
+  // Import core EE typedefs into view so HLIL ConstantRenderer (Ps2VifCode) and DataRenderers preserve names.
+  if (auto libs = plat->GetTypeLibrariesByName("SYSCALLS"); !libs.empty()) {
+    for (const char* tname : {"Ps2VifCode", "Ps2DmaTag", "Ps2GifTag", "u_long128", "ee_thread_t", "ee_sema_t"}) {
+      QualifiedName qn(tname);
+      if (!view->GetTypeByName(qn)) {
+        if (Ref<Type> t = libs[0]->GetNamedType(qn)) {
+          view->DefineType(Type::GenerateAutoTypeId("ps2psp", qn), qn, t);
+        }
+      }
+    }
+  }
+
   // Inventory DVP / MPG VU overlays into ps2psp.vu_overlays metadata + DataSymbols at each LMA!
   const auto overlays = discover_vu_overlays(raw, elf);
   if (!overlays.empty()) {

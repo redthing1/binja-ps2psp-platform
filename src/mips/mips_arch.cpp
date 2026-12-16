@@ -1285,7 +1285,8 @@ bool MipsArchitecture::LiftFunction(LowLevelILFunction* function, FunctionLifter
       if (countAfter > countBefore) {
         auto last = function->GetInstruction(countAfter - 1);
         if (last.operation == LLIL_RET &&
-            (function->HasIndirectBranches() || !function->GetFunction()->CanReturn().GetValue())) {
+            (function->HasIndirectBranches() ||
+             (function->GetFunction() && !function->GetFunction()->CanReturn().GetValue()))) {
           const size_t asz = platform->GetAddressSize();
           last.Replace(function->SetRegister(asz, LLIL_TEMP(0), last.GetDestExpr().exprIndex));
           function->AddInstruction(function->Jump(function->Register(asz, LLIL_TEMP(0)), last));
