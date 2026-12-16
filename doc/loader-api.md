@@ -1,6 +1,6 @@
 # Loader metadata and PS2VU container
 
-The plugin registers four dedicated `BinaryViewType`s (`PS2 EE`, `PS2 IOP IRX`, `PS2 VU`, `PSP`) plus an `ELF` (`EM_MIPS`, little-endian) platform recognizer and finalizer so opening a PS2 EE ELF, IOP `.irx`, or decrypted PSP ELF/PRX directly with default Binary Ninja settings applies the full native loader pipeline.
+The plugin registers an `ELF` (`EM_MIPS`, little-endian) platform recognizer and finalizer for PS2 EE ELFs, IOP `.irx` modules, and decrypted PSP ELFs/PRXs, plus the `PS2 VU` `BinaryViewType` for standalone VU0/VU1 microcode containers.
 
 ## View metadata
 
@@ -17,6 +17,8 @@ Loaders and external tooling read and write view metadata under the `ps2psp.*` n
 | `ps2psp.iop_module_name` | `string` | Module name from `.iopmod` / `PT_SCE_IOPMOD`. |
 | `ps2psp.iop_module_version` | `uint64` | Packed 16-bit IOP module version (`(major << 8) | minor`). |
 | `ps2psp.modinfo_addr` | `uint64` | Mapped virtual address of `SceModuleInfo` in a PSP view. |
+| `ps2psp.module_base` | `uint64` | Mapped load base virtual address of the first loaded PSP segment. |
+| `ps2psp.is_prx` | `bool` | `true` when the loaded PSP image is a relocatable `ET_SCE_PRX` module. |
 | `ps2psp.psp_module_name` | `string` | Module name from `SceModuleInfo.modName`. |
 
 ## `PS2VU` container format
