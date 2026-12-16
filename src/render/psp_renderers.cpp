@@ -32,13 +32,148 @@ bool type_has_name(Type* type, const char* expected) {
   return false;
 }
 
-bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected) {
-  auto t = expr.GetType().GetValue();
-  return t && type_has_name(t, expected);
+Ref<Type> resolve_callee_func_type(const HighLevelILInstruction& call_expr) {
+  if (!call_expr.function) return nullptr;
+  HighLevelILInstruction dest;
+  if (call_expr.operation == HLIL_CALL) {
+    dest = call_expr.GetDestExpr<HLIL_CALL>();
+  } else if (call_expr.operation == HLIL_CALL_SSA) {
+    dest = call_expr.GetDestExpr<HLIL_CALL_SSA>();
+  } else if (call_expr.operation == HLIL_TAILCALL) {
+    dest = call_expr.GetDestExpr<HLIL_TAILCALL>();
+  } else {
+    return nullptr;
+  }
+
+  // First check direct constant call target -> Function::GetType() (preserves typedefs like SceResult!).
+  if (dest.operation == HLIL_CONST_PTR || dest.operation == HLIL_IMPORT) {
+    const uint64_t addr = dest.GetConstant();
+    if (auto fn = call_expr.function->GetFunction()) {
+      if (auto view = fn->GetView()) {
+        if (auto plat = fn->GetPlatform()) {
+          if (auto callee = view->GetAnalysisFunction(plat, addr)) {
+            if (auto fty = callee->GetType()) return fty;
+          }
+        }
+        auto funcs = view->GetAnalysisFunctionsForAddress(addr);
+        if (!funcs.empty() && funcs[0]) {
+          if (auto fty = funcs[0]->GetType()) return fty;
+        }
+      }
+    }
+  }
+
+  // Fallback to expression type on dest (function or pointer-to-function).
+  if (auto dt = dest.GetType().GetValue()) {
+    if (dt->GetClass() == FunctionTypeClass) return dt;
+    if (dt->GetClass() == PointerTypeClass) {
+      if (auto ct = dt->GetChildType().GetValue(); ct && ct->GetClass() == FunctionTypeClass) return ct;
+    }
+  }
+  return nullptr;
+}
+
+bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected, int depth = 0) {
+  if (depth > 3 || !expr.function) return false;
+  if (auto t = expr.GetType().GetValue(); t && type_has_name(t, expected)) return true;
+
+  switch (expr.operation) {
+    case HLIL_SX:
+    case HLIL_ZX:
+    case HLIL_LOW_PART:
+      return expr_has_type_name(expr.GetSourceExpr(), expected, depth + 1);
+
+    case HLIL_CALL:
+    case HLIL_CALL_SSA:
+    case HLIL_TAILCALL: {
+      if (auto fty = resolve_callee_func_type(expr)) {
+        if (auto rt = fty->GetChildType().GetValue(); rt && type_has_name(rt, expected)) return true;
+      }
+      return false;
+    }
+
+    case HLIL_VAR:
+    case HLIL_VAR_SSA: {
+      auto fn = expr.function->GetFunction();
+      if (!fn) return false;
+      const Variable var = (expr.operation == HLIL_VAR) ? expr.GetVariable<HLIL_VAR>()
+                                                        : expr.GetSSAVariable<HLIL_VAR_SSA>().var;
+      if (auto vt = fn->GetVariableType(var).GetValue(); vt && type_has_name(vt, expected)) return true;
+
+      // BN's HLIL type propagator unwraps scalar typedefs (`typedef int32_t SceResult`) on local vars.
+      // Follow 1-hop SSA definition to recover the producer call/variable typedef!
+      Ref<HighLevelILFunction> ssa = expr.function->GetSSAForm();
+      if (!ssa) return false;
+      SSAVariable sv;
+      if (expr.operation == HLIL_VAR_SSA) {
+        sv = expr.GetSSAVariable<HLIL_VAR_SSA>();
+      } else {
+        const size_t ssa_idx = expr.function->GetSSAExprIndex(expr.exprIndex);
+        if (ssa_idx >= ssa->GetExprCount()) return false;
+        const auto ssa_e = ssa->GetExpr(ssa_idx);
+        if (ssa_e.operation != HLIL_VAR_SSA) return false;
+        sv = ssa_e.GetSSAVariable<HLIL_VAR_SSA>();
+      }
+      const size_t def_idx = ssa->GetSSAVarDefinition(sv);
+      if (def_idx >= ssa->GetInstructionCount()) return false;
+      const auto def = ssa->GetInstruction(def_idx);
+      switch (def.operation) {
+        case HLIL_VAR_INIT_SSA:
+          return expr_has_type_name(def.GetSourceExpr<HLIL_VAR_INIT_SSA>(), expected, depth + 1);
+        case HLIL_ASSIGN:
+          return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN>(), expected, depth + 1);
+        case HLIL_ASSIGN_MEM_SSA:
+          return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN_MEM_SSA>(), expected, depth + 1);
+        case HLIL_ASSIGN_UNPACK:
+          return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN_UNPACK>(), expected, depth + 1);
+        case HLIL_ASSIGN_UNPACK_MEM_SSA:
+          return expr_has_type_name(def.GetSourceExpr<HLIL_ASSIGN_UNPACK_MEM_SSA>(), expected, depth + 1);
+        default:
+          return false;
+      }
+    }
+
+    default:
+      return false;
+  }
+}
+
+bool is_ordered_comparison_parent(const HighLevelILInstruction& instr) {
+  if (!instr.function || !instr.HasParent()) return false;
+  const auto parent = instr.GetParent();
+  if (parent.exprIndex == instr.exprIndex) return false;
+  switch (parent.operation) {
+    case HLIL_CMP_SLT:
+    case HLIL_CMP_SGE:
+    case HLIL_CMP_SLE:
+    case HLIL_CMP_SGT:
+    case HLIL_CMP_ULT:
+    case HLIL_CMP_UGE:
+    case HLIL_CMP_ULE:
+    case HLIL_CMP_UGT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool is_unambiguous_error_parent(const HighLevelILInstruction& instr) {
+  if (!instr.function || !instr.HasParent()) return false;
+  const auto parent = instr.GetParent();
+  if (parent.exprIndex == instr.exprIndex) return false;
+  switch (parent.operation) {
+    case HLIL_RET:
+    case HLIL_CMP_E:
+    case HLIL_CMP_NE:
+    case HLIL_CASE:
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool parent_context_matches(const HighLevelILInstruction& instr, const char* expected) {
-  if (!instr.function) return false;
+  if (!instr.function || !instr.HasParent()) return false;
   const auto parent = instr.GetParent();
   if (parent.exprIndex == instr.exprIndex) return false;
 
@@ -63,6 +198,10 @@ bool parent_context_matches(const HighLevelILInstruction& instr, const char* exp
       const auto dest = parent.GetDestExpr<HLIL_ASSIGN>();
       return dest.exprIndex != instr.exprIndex && expr_has_type_name(dest, expected);
     }
+    case HLIL_ASSIGN_MEM_SSA: {
+      const auto dest = parent.GetDestExpr<HLIL_ASSIGN_MEM_SSA>();
+      return dest.exprIndex != instr.exprIndex && expr_has_type_name(dest, expected);
+    }
     case HLIL_VAR_INIT: {
       const auto var = parent.GetDestVariable<HLIL_VAR_INIT>();
       auto fn = instr.function->GetFunction();
@@ -70,11 +209,44 @@ bool parent_context_matches(const HighLevelILInstruction& instr, const char* exp
       auto vt = fn->GetVariableType(var).GetValue();
       return vt && type_has_name(vt, expected);
     }
+    case HLIL_VAR_INIT_SSA: {
+      const auto sv = parent.GetDestSSAVariable<HLIL_VAR_INIT_SSA>();
+      auto fn = instr.function->GetFunction();
+      if (!fn) return false;
+      auto vt = fn->GetVariableType(sv.var).GetValue();
+      return vt && type_has_name(vt, expected);
+    }
     case HLIL_RET: {
       auto fn = instr.function->GetFunction();
       if (!fn) return false;
       auto rt = fn->GetReturnType().GetValue();
       return rt && type_has_name(rt, expected);
+    }
+    case HLIL_CASE: {
+      if (!parent.HasParent()) return false;
+      const auto sw = parent.GetParent();
+      if (sw.operation != HLIL_SWITCH) return false;
+      return expr_has_type_name(sw.GetConditionExpr<HLIL_SWITCH>(), expected);
+    }
+    case HLIL_CALL:
+    case HLIL_CALL_SSA:
+    case HLIL_TAILCALL: {
+      auto fty = resolve_callee_func_type(parent);
+      if (!fty) return false;
+      const auto params = fty->GetParameters();
+      const auto args = parent.GetParameterExprs();
+      size_t idx = 0;
+      for (const auto& arg : args) {
+        if (arg.exprIndex == instr.exprIndex) {
+          if (idx < params.size()) {
+            auto pt = params[idx].type.GetValue();
+            return pt && type_has_name(pt, expected);
+          }
+          return false;
+        }
+        ++idx;
+      }
+      return false;
     }
     default:
       return false;
@@ -396,7 +568,7 @@ static constexpr SceErrorEntry kSceErrors[] = {
     {0x800203E8u, "SCE_KERNEL_ERROR_NXIO"},
     {0x800203E9u, "SCE_KERNEL_ERROR_IO"},
     {0x800203EAu, "SCE_KERNEL_ERROR_NOMEM"},
-    {0x800203EBu, "SCE_KERNEL_ERROR_STDIO_NOT_OPENED"},
+    {0x800203EBu, "SCE_KERNEL_ERROR_DECI2P_TOOSMALL_BUFFER"},
     {0x8002044Cu, "SCE_KERNEL_ERROR_CACHE_ALIGNMENT"},
 };
 
@@ -650,18 +822,30 @@ class SceResultRenderer final : public ConstantRenderer {
                       HighLevelILTokenEmitter& tokens, DisassemblySettings*,
                       BNOperatorPrecedence) override {
     if (!is_psp_hlil_func(instr.function)) return false;
-    if (!type_has_name(type, "SceResult") && !parent_context_matches(instr, "SceResult")) {
-      return false;
-    }
-
     const uint32_t u = static_cast<uint32_t>(val);
-    if (const char* exact = lookup_sce_error_name(u)) {
-      tokens.Append(CodeSymbolToken, exact);
+    const bool explicit_type = type_has_name(type, "SceResult");
+    const bool ctx_match = explicit_type || parent_context_matches(instr, "SceResult");
+
+    if (u == 0) {
+      // Never render ordered sign checks (`res < 0`, `res >= 0`) as `res < SCE_ERROR_OK`.
+      if (!ctx_match || is_ordered_comparison_parent(instr)) return false;
+      tokens.Append(CodeSymbolToken, "SCE_ERROR_OK");
       return true;
     }
 
-    // Only format structured SCE errors when bit 31 (Error) is set and reserved bits [29:28] == 0.
-    if ((u & 0xB0000000u) != 0x80000000u) return false;
+    if (const char* exact = lookup_sce_error_name(u)) {
+      if (ctx_match || is_unambiguous_error_parent(instr)) {
+        tokens.Append(CodeSymbolToken, exact);
+        return true;
+      }
+      return false;
+    }
+
+    if (!ctx_match) return false;
+
+    // Only format structured SCE errors when bit 31 (Error) is set, reserved bits [29:28] == 0,
+    // and value is not the bare sign bit 0x80000000.
+    if ((u & 0xB0000000u) != 0x80000000u || u == 0x80000000u) return false;
 
     const uint32_t fac = (u >> 16) & 0x0FFFu;
     const uint32_t code = u & 0xFFFFu;

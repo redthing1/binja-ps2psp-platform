@@ -9,25 +9,6 @@ namespace ps2psp::loader {
 
 namespace {
 
-std::vector<AddrRange> merge_ranges(std::vector<AddrRange> ranges, uint64_t clip_start, uint64_t clip_end) {
-  std::vector<AddrRange> clipped;
-  for (const auto& r : ranges) {
-    const uint64_t s = std::max(r.start, clip_start);
-    const uint64_t e = std::min(r.end, clip_end);
-    if (s < e) clipped.push_back({s, e});
-  }
-  std::sort(clipped.begin(), clipped.end(), [](const AddrRange& a, const AddrRange& b) { return a.start < b.start; });
-  std::vector<AddrRange> merged;
-  for (const auto& r : clipped) {
-    if (!merged.empty() && r.start <= merged.back().end) {
-      merged.back().end = std::max(merged.back().end, r.end);
-    } else {
-      merged.push_back(r);
-    }
-  }
-  return merged;
-}
-
 bool in_any_range(uint64_t addr, const std::vector<AddrRange>& ranges) {
   for (const auto& r : ranges) {
     if (addr >= r.start && addr < r.end) return true;
@@ -217,16 +198,28 @@ uint32_t elf_pf_to_bn_flags(uint32_t pf) {
   return f;
 }
 
-void map_pt_load_splitting_ro(BinaryView* view, const Elf32Phdr& ph, uint64_t vaddr_base,
-                              const std::vector<AddrRange>& ro_ranges, const std::string& region_prefix,
-                              const std::vector<uint8_t>* relocated_data) {
+uint32_t elf_shf_to_bn_flags(uint32_t sh_flags, bool force_ro_non_code) {
+  if (force_ro_non_code) return SegmentReadable | SegmentContainsData;
+  const bool w = (sh_flags & kShfWrite) != 0;
+  const bool x = (sh_flags & kShfExecinstr) != 0;
+  if (x && !w) return SegmentReadable | SegmentExecutable | SegmentContainsCode;
+  if (w && !x) return SegmentReadable | SegmentWritable | SegmentContainsData;
+  if (w && x) {
+    return SegmentReadable | SegmentWritable | SegmentExecutable | SegmentContainsCode | SegmentContainsData;
+  }
+  return SegmentReadable | SegmentContainsData;
+}
+
+void map_pt_load_with_sections(BinaryView* view, const Elf32Phdr& ph, uint64_t vaddr_base,
+                               const std::vector<SectionPermRange>& sec_perms, const std::string& region_prefix,
+                               const std::vector<uint8_t>* relocated_data) {
   if (!view || ph.p_memsz == 0) return;
 
   const uint64_t seg_start = vaddr_base;
   const uint64_t file_end = seg_start + ph.p_filesz;
   const uint64_t seg_end = seg_start + ph.p_memsz;
   const uint32_t full_flags = elf_pf_to_bn_flags(ph.p_flags);
-  const uint32_t ro_flags = SegmentReadable | SegmentContainsData;
+  const uint32_t ro_non_code_flags = SegmentReadable | SegmentContainsData;
 
   auto emit_backed_slice = [&](uint64_t s, uint64_t e, uint32_t flags, size_t idx) {
     if (e <= s) return;
@@ -241,20 +234,55 @@ void map_pt_load_splitting_ro(BinaryView* view, const Elf32Phdr& ph, uint64_t va
     }
   };
 
-  // Split file-backed portion around read-only ranges so .rodata jump tables are NEVER marked writable!
+  // Split file-backed portion by per-section permissions using coordinate compression so overlapping
+  // or adjacent sections produce clean, merged, non-overlapping segment slices.
   if (ph.p_filesz > 0) {
-    const auto merged_ro = merge_ranges(ro_ranges, seg_start, file_end);
-    uint64_t cur = seg_start;
-    size_t idx = 0;
-    for (const auto& ro : merged_ro) {
-      if (ro.start > cur) {
-        emit_backed_slice(cur, ro.start, full_flags, idx++);
+    std::vector<SectionPermRange> clipped;
+    std::vector<uint64_t> pts;
+    pts.reserve(sec_perms.size() * 2 + 2);
+    pts.push_back(seg_start);
+    pts.push_back(file_end);
+
+    for (const auto& r : sec_perms) {
+      const uint64_t s = std::max(r.start, seg_start);
+      const uint64_t e = std::min(r.end, file_end);
+      if (s < e) {
+        clipped.push_back({s, e, r.bn_flags});
+        pts.push_back(s);
+        pts.push_back(e);
       }
-      emit_backed_slice(ro.start, ro.end, ro_flags, idx++);
-      cur = ro.end;
     }
-    if (cur < file_end) {
-      emit_backed_slice(cur, file_end, full_flags, idx++);
+
+    std::sort(pts.begin(), pts.end());
+    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+
+    std::vector<SectionPermRange> merged;
+    for (size_t k = 0; k + 1 < pts.size(); ++k) {
+      const uint64_t a = pts[k];
+      const uint64_t b = pts[k + 1];
+      if (b <= a) continue;
+
+      bool any = false;
+      bool forced_ro = false;
+      uint32_t combined = 0;
+      for (const auto& r : clipped) {
+        if (r.start <= a && b <= r.end) {
+          any = true;
+          if (r.bn_flags == ro_non_code_flags) forced_ro = true;
+          combined |= r.bn_flags;
+        }
+      }
+      const uint32_t flags = !any ? full_flags : (forced_ro ? ro_non_code_flags : combined);
+      if (!merged.empty() && merged.back().end == a && merged.back().bn_flags == flags) {
+        merged.back().end = b;
+      } else {
+        merged.push_back({a, b, flags});
+      }
+    }
+
+    size_t idx = 0;
+    for (const auto& sl : merged) {
+      emit_backed_slice(sl.start, sl.end, sl.bn_flags, idx++);
     }
   }
 
@@ -284,8 +312,20 @@ void add_unbacked_region_if_free(BinaryView* view, const std::string& sec_name, 
   }
 }
 
-void clear_auto_segments_and_sections(BinaryView* view) {
+void clear_auto_segments_and_sections(BinaryView* view, bool clear_auto_syms_and_funcs) {
   if (!view) return;
+  if (clear_auto_syms_and_funcs) {
+    // Wipe pre-finalization functions and auto symbols created by stock ElfView::Init()
+    // at un-rebased addresses or inside non-EE sections (e.g. .vutext) before re-populating.
+    auto funcs = view->GetAnalysisFunctionList();
+    for (const auto& fn : funcs) {
+      if (fn) view->RemoveAnalysisFunction(fn, false);
+    }
+    auto syms = view->GetSymbols();
+    for (const auto& sym : syms) {
+      if (sym && sym->IsAutoDefined()) view->UndefineAutoSymbol(sym);
+    }
+  }
   auto secs = view->GetSections();
   for (const auto& sec : secs) {
     if (sec) view->RemoveAutoSection(sec->GetName());
@@ -296,7 +336,8 @@ void clear_auto_segments_and_sections(BinaryView* view) {
   }
 }
 
-void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf, uint64_t rebase,
+void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf,
+                        const std::function<uint64_t(uint32_t)>& rebase_fn,
                         const std::vector<AddrRange>& non_code_ranges) {
   if (!view) return;
   for (const auto& sym : elf.syms) {
@@ -306,7 +347,7 @@ void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf,
     // Skip compiler local labels like $L123 or .L123
     if (sym.name[0] == '$' || (sym.name.size() >= 2 && sym.name[0] == '.' && sym.name[1] == 'L')) continue;
 
-    const uint64_t addr = static_cast<uint64_t>(sym.st_value) + rebase;
+    const uint64_t addr = rebase_fn ? rebase_fn(sym.st_value) : static_cast<uint64_t>(sym.st_value);
     if (!view->IsValidOffset(addr)) continue;
 
     if (t == 2 /* STT_FUNC */ && !in_any_range(addr, non_code_ranges) && view->IsOffsetExecutable(addr)) {
@@ -316,6 +357,14 @@ void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf,
       view->DefineAutoSymbol(new Symbol(DataSymbol, sym.name, addr));
     }
   }
+}
+
+void import_elf_symbols(BinaryView* view, Platform* plat, const Elf32Image& elf, uint64_t rebase,
+                        const std::vector<AddrRange>& non_code_ranges) {
+  import_elf_symbols(
+      view, plat, elf,
+      [rebase](uint32_t v) -> uint64_t { return static_cast<uint64_t>(v) + rebase; },
+      non_code_ranges);
 }
 
 }  // namespace ps2psp::loader

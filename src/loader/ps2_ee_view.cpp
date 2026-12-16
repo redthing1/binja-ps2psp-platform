@@ -8,6 +8,7 @@
 
 #include "data/mmio_tables.hpp"
 #include "loader/elf_common.hpp"
+#include "vu/vu_types.hpp"
 
 using namespace BinaryNinja;
 
@@ -30,7 +31,7 @@ bool is_ro_section_name(const std::string& name) {
 
 bool is_vu_non_code_section(const Elf32Shdr& sh) {
   return sh.name == ".vutext" || sh.name == ".vudata" || sh.name.rfind(".DVP.", 0) == 0 ||
-         sh.sh_type == kShtDvpOvlytab;
+         sh.sh_type == kShtDvpOvlytab || sh.sh_type == kShtDvpOverlay;
 }
 
 struct VuOverlayEntry {
@@ -92,7 +93,10 @@ std::vector<VuOverlayEntry> discover_vu_overlays(BinaryView* raw, const Elf32Ima
       out.push_back(std::move(e));
     }
 
-    // Derive each overlay's byte size from the next sorted LMA (or .vutext end).
+    // Derive each overlay's exact byte size:
+    //   1) matching SHT_DVP_OVERLAY (0x7FFFF421) section sh_size (exact dvp-as size),
+    //   2) VIF MPG header immediately preceding lma (file_offset - 4),
+    //   3) fallback to next sorted LMA (or .vutext end), trimming any trailing 8-byte NOP+MPG prefix.
     std::sort(out.begin(), out.end(), [](const VuOverlayEntry& a, const VuOverlayEntry& b) { return a.lma < b.lma; });
     for (size_t i = 0; i < out.size(); ++i) {
       uint32_t end_lma = 0;
@@ -101,8 +105,35 @@ std::vector<VuOverlayEntry> discover_vu_overlays(BinaryView* raw, const Elf32Ima
       } else if (vutext_end > out[i].lma) {
         end_lma = vutext_end;
       }
-      if (end_lma > out[i].lma) {
-        out[i].size = (end_lma - out[i].lma) & ~7u;
+      const uint32_t max_span = (end_lma > out[i].lma) ? ((end_lma - out[i].lma) & ~7u) : 0u;
+
+      uint32_t exact_sz = 0;
+      if (const Elf32Shdr* osh = elf.find_section(out[i].name); osh && osh->sh_size >= 8) {
+        exact_sz = osh->sh_size & ~7u;
+      }
+      if (exact_sz == 0 && out[i].file_offset >= 4 && out[i].file_offset <= file_len) {
+        uint8_t tb[4];
+        if (raw->Read(tb, out[i].file_offset - 4, 4) == 4) {
+          const uint32_t tag = rd_u32_le(tb);
+          if (((tag >> 24) & 0x7Fu) == 0x4Au) {
+            const uint32_t num = (tag >> 16) & 0xFFu;
+            exact_sz = (num ? num : 256u) * 8u;
+          }
+        }
+      }
+      if (exact_sz > 0) {
+        if (max_span > 0 && exact_sz > max_span) exact_sz = max_span;
+        out[i].size = exact_sz;
+      } else if (max_span > 0) {
+        uint32_t span = max_span;
+        if (i + 1 < out.size() && span > 8 && out[i + 1].file_offset >= 4 && out[i + 1].file_offset <= file_len) {
+          uint8_t ntb[4];
+          if (raw->Read(ntb, out[i + 1].file_offset - 4, 4) == 4 &&
+              (((rd_u32_le(ntb) >> 24) & 0x7Fu) == 0x4Au)) {
+            span -= 8u;
+          }
+        }
+        out[i].size = span;
       }
     }
     return out;
@@ -116,13 +147,28 @@ std::vector<VuOverlayEntry> discover_vu_overlays(BinaryView* raw, const Elf32Ima
     const size_t vlen = vbuf.GetLength();
     for (size_t off = 0; off + 12 <= vlen; off += 4) {
       const uint32_t code = rd_u32_le(vp + off);
-      const uint8_t cmd = static_cast<uint8_t>((code >> 24) & 0x7Fu);
-      if (cmd != 0x4Au) continue;  // VIF MPG
+      // Require exact VIF MPG opcode byte 0x4A (no spurious 0xCA VU data/code false positives).
+      if ((code >> 24) != 0x4Au) continue;
       uint32_t num = (code >> 16) & 0xFFu;
       if (num == 0) num = 256;
       const uint32_t bytes = num * 8u;
       const uint32_t load_addr = (code & 0xFFFFu) * 8u;
       if (load_addr >= 0x4000u || off + 4 + bytes > vlen) continue;
+      // Validate up to the first 4 VU packets decode cleanly (and aren't all-zero padding).
+      const size_t check_pkts = std::min<size_t>(num, 4);
+      bool ok = true;
+      bool any_nonzero = false;
+      for (size_t pi = 0; pi < check_pkts; ++pi) {
+        const uint32_t lo = rd_u32_le(vp + off + 4 + pi * 8);
+        const uint32_t hi = rd_u32_le(vp + off + 4 + pi * 8 + 4);
+        if (lo != 0 || hi != 0) any_nonzero = true;
+        vu::VuPacket pkt;
+        if (!vu::decode_vu_packet(lo, hi, load_addr + pi * 8, pkt)) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok || !any_nonzero) continue;
       VuOverlayEntry e;
       e.name = "vu_mpg_" + std::to_string(out.size());
       e.lma = vutext->sh_addr + static_cast<uint32_t>(off + 4);
@@ -183,17 +229,18 @@ bool populate_ps2_ee_view(BinaryView* view, bool clear_existing, uint64_t& out_e
     view->SetDefaultArchitecture(arch);
     view->SetDefaultPlatform(plat);
   } else {
-    clear_auto_segments_and_sections(view);
+    clear_auto_segments_and_sections(view, !backed);
   }
 
-  // Collect read-only data & non-code VU section ranges so we split them out of RW PT_LOAD PHDRs!
-  std::vector<AddrRange> ro_ranges;
+  // Build precise per-section permission ranges so .text stays RX (non-writable), .rodata/.vutext
+  // stay RO non-code, and .data/.ctors/.dtors/.sdata stay RW non-executable even under RWX PT_LOADs.
+  std::vector<SectionPermRange> sec_perms;
   std::vector<AddrRange> non_code_ranges;
   for (const auto& sh : elf.shdrs) {
-    if (sh.sh_size == 0 || sh.sh_addr == 0) continue;
-    if (is_ro_section_name(sh.name) || ((sh.sh_flags & kShfAlloc) && !(sh.sh_flags & (kShfWrite | kShfExecinstr)))) {
-      ro_ranges.push_back({sh.sh_addr, static_cast<uint64_t>(sh.sh_addr) + sh.sh_size});
-    }
+    if (sh.sh_size == 0 || sh.sh_addr == 0 || !(sh.sh_flags & kShfAlloc)) continue;
+    const bool force_ro = is_vu_non_code_section(sh) || is_ro_section_name(sh.name);
+    sec_perms.push_back(
+        {sh.sh_addr, static_cast<uint64_t>(sh.sh_addr) + sh.sh_size, elf_shf_to_bn_flags(sh.sh_flags, force_ro)});
     if (is_vu_non_code_section(sh)) {
       non_code_ranges.push_back({sh.sh_addr, static_cast<uint64_t>(sh.sh_addr) + sh.sh_size});
     }
@@ -203,7 +250,7 @@ bool populate_ps2_ee_view(BinaryView* view, bool clear_existing, uint64_t& out_e
   size_t seg_idx = 0;
   for (const auto& ph : elf.phdrs) {
     if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
-    map_pt_load_splitting_ro(view, ph, ph.p_vaddr, ro_ranges, "ee_seg" + std::to_string(seg_idx++), nullptr);
+    map_pt_load_with_sections(view, ph, ph.p_vaddr, sec_perms, "ee_seg" + std::to_string(seg_idx++), nullptr);
   }
 
   for (const auto& sh : elf.shdrs) {
@@ -267,9 +314,12 @@ bool populate_ps2_ee_view(BinaryView* view, bool clear_existing, uint64_t& out_e
 
   data::apply_mmio_table(view, data::ps2_ee_mmio_begin(), data::ps2_ee_mmio_end());
 
-  // Import core EE typedefs into view so HLIL ConstantRenderer (Ps2VifCode) and DataRenderers preserve names.
+  // Import all 14 EE SDK typedefs/structs into view so prototypes & HLIL/Data renderers resolve cleanly.
   if (auto libs = plat->GetTypeLibrariesByName("SYSCALLS"); !libs.empty()) {
-    for (const char* tname : {"Ps2VifCode", "Ps2DmaTag", "Ps2GifTag", "u_long128", "ee_thread_t", "ee_sema_t"}) {
+    for (const char* tname :
+         {"u_long128", "sceVu0FVECTOR", "sceVu0FMATRIX", "Ps2VifCode", "Ps2DmaTag", "Ps2GifTag",
+          "ee_thread_t", "ee_thread_status_t", "ee_sema_t", "SifDmaTransfer_t", "SifCmdHeader_t",
+          "SifRpcHeader_t", "SifRpcClientData_t", "SifRpcServerData_t"}) {
       QualifiedName qn(tname);
       if (!view->GetTypeByName(qn)) {
         if (Ref<Type> t = libs[0]->GetNamedType(qn)) {

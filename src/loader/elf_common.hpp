@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,7 @@ constexpr uint32_t kShtSceIopMod = 0x70000080;
 constexpr uint32_t kShtPspRel1 = 0x700000A0;
 constexpr uint32_t kShtPspRel2 = 0x700000A1;
 constexpr uint32_t kShtDvpOvlytab = 0x7FFFF420;
+constexpr uint32_t kShtDvpOverlay = 0x7FFFF421;
 
 constexpr uint32_t kShfWrite = 0x1;
 constexpr uint32_t kShfAlloc = 0x2;
@@ -111,6 +113,12 @@ struct AddrRange {
   uint64_t end = 0;
 };
 
+struct SectionPermRange {
+  uint64_t start = 0;
+  uint64_t end = 0;
+  uint32_t bn_flags = 0;
+};
+
 inline uint16_t rd_u16_le(const uint8_t* p) {
   return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
 }
@@ -135,23 +143,33 @@ bool parse_elf32(BinaryNinja::BinaryView* raw, Elf32Image& out, bool parse_syms 
 // Convert ELF PF_R/W/X flags to BN Segment flags.
 uint32_t elf_pf_to_bn_flags(uint32_t pf);
 
-// Map a PT_LOAD segment into `view`, splitting out any non-writable `ro_ranges` so read-only data
-// (such as .rodata jump tables inside RW ELF PHDRs) gets clean SegmentReadable without SegmentWritable!
+// Convert ELF section SHF_* flags to precise BN Segment flags.
+uint32_t elf_shf_to_bn_flags(uint32_t sh_flags, bool force_ro_non_code = false);
+
+// Map a PT_LOAD segment into `view`, splitting file-backed ranges by per-section permissions
+// (`sec_perms`) so .text stays RX (non-writable for switch-table recovery), .rodata/.vutext stay R
+// (non-writable, non-executable), and .data stays RW (non-executable so linear sweep skips data).
 // If `relocated_data` is non-null (size == ph.p_filesz), maps backed by MemoryMap::AddDataMemoryRegion;
 // otherwise maps backed directly by the parent Raw file via AddAutoSegment.
-void map_pt_load_splitting_ro(BinaryNinja::BinaryView* view, const Elf32Phdr& ph, uint64_t vaddr_base,
-                              const std::vector<AddrRange>& ro_ranges, const std::string& region_prefix,
-                              const std::vector<uint8_t>* relocated_data = nullptr);
+void map_pt_load_with_sections(BinaryNinja::BinaryView* view, const Elf32Phdr& ph, uint64_t vaddr_base,
+                               const std::vector<SectionPermRange>& sec_perms, const std::string& region_prefix,
+                               const std::vector<uint8_t>* relocated_data = nullptr);
 
 // Add an unbacked RAM / MMIO segment only if it does not overlap existing mapped segments.
 void add_unbacked_region_if_free(BinaryNinja::BinaryView* view, const std::string& sec_name, uint64_t start,
                                  uint64_t length, uint32_t seg_flags, BNSectionSemantics semantics);
 
 // Remove all existing auto-segments and auto-sections (used when finalizing an ELF view cleanly).
-void clear_auto_segments_and_sections(BinaryNinja::BinaryView* view);
+// When `clear_auto_syms_and_funcs` is true (fresh, non-.bndb ELF finalization), also clears
+// pre-finalization functions and auto symbols left at un-rebased addresses by stock ElfView::Init().
+void clear_auto_segments_and_sections(BinaryNinja::BinaryView* view, bool clear_auto_syms_and_funcs = false);
 
 // Import non-empty ELF STT_FUNC / STT_OBJECT symbols into `view`.
 void import_elf_symbols(BinaryNinja::BinaryView* view, BinaryNinja::Platform* plat, const Elf32Image& elf,
                         uint64_t rebase, const std::vector<AddrRange>& non_code_ranges = {});
+
+void import_elf_symbols(BinaryNinja::BinaryView* view, BinaryNinja::Platform* plat, const Elf32Image& elf,
+                        const std::function<uint64_t(uint32_t)>& rebase_fn,
+                        const std::vector<AddrRange>& non_code_ranges = {});
 
 }  // namespace ps2psp::loader

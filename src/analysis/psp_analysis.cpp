@@ -38,11 +38,17 @@ void run_psp_activity(Ref<AnalysisContext> ctx) {
     Ref<Type> fty = sdk_tl->GetNamedObject(QualifiedName(name));
     if (fty) {
       fn->ApplyImportedTypes(sym, fty);
+      fn->SetAutoPure(Confidence<bool>(false, BN_FULL_CONFIDENCE));
       if (!fty->CanReturn().GetValue()) {
         fn->SetAutoCanReturn(Confidence<bool>(false, BN_FULL_CONFIDENCE));
       }
-    } else if (const auto* pe = data::lookup_psp_proto(name); pe && pe->noreturn) {
-      fn->SetAutoCanReturn(Confidence<bool>(false, BN_FULL_CONFIDENCE));
+    } else {
+      if (sym->GetType() == ImportedFunctionSymbol) {
+        fn->SetAutoPure(Confidence<bool>(false, BN_FULL_CONFIDENCE));
+      }
+      if (const auto* pe = data::lookup_psp_proto(name); pe && pe->noreturn) {
+        fn->SetAutoCanReturn(Confidence<bool>(false, BN_FULL_CONFIDENCE));
+      }
     }
   }
 }

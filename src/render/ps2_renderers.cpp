@@ -1,5 +1,6 @@
 #include "render/ps2_renderers.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -29,13 +30,60 @@ bool type_has_name(Type* type, const char* expected) {
   return false;
 }
 
+Ref<Type> resolve_callee_func_type(const HighLevelILInstruction& call_expr) {
+  if (!call_expr.function) return nullptr;
+  HighLevelILInstruction dest;
+  if (call_expr.operation == HLIL_CALL) {
+    dest = call_expr.GetDestExpr<HLIL_CALL>();
+  } else if (call_expr.operation == HLIL_CALL_SSA) {
+    dest = call_expr.GetDestExpr<HLIL_CALL_SSA>();
+  } else if (call_expr.operation == HLIL_TAILCALL) {
+    dest = call_expr.GetDestExpr<HLIL_TAILCALL>();
+  } else {
+    return nullptr;
+  }
+
+  if (dest.operation == HLIL_CONST_PTR || dest.operation == HLIL_IMPORT) {
+    const uint64_t addr = dest.GetConstant();
+    if (auto fn = call_expr.function->GetFunction()) {
+      if (auto view = fn->GetView()) {
+        if (auto plat = fn->GetPlatform()) {
+          if (auto callee = view->GetAnalysisFunction(plat, addr)) {
+            if (auto fty = callee->GetType()) return fty;
+          }
+        }
+        auto funcs = view->GetAnalysisFunctionsForAddress(addr);
+        if (!funcs.empty() && funcs[0]) {
+          if (auto fty = funcs[0]->GetType()) return fty;
+        }
+      }
+    }
+  }
+  if (auto dt = dest.GetType().GetValue()) {
+    if (dt->GetClass() == FunctionTypeClass) return dt;
+    if (dt->GetClass() == PointerTypeClass) {
+      if (auto ct = dt->GetChildType().GetValue(); ct && ct->GetClass() == FunctionTypeClass) return ct;
+    }
+  }
+  return nullptr;
+}
+
 bool expr_has_type_name(const HighLevelILInstruction& expr, const char* expected) {
+  if (!expr.function) return false;
   auto t = expr.GetType().GetValue();
-  return t && type_has_name(t, expected);
+  if (t && type_has_name(t, expected)) return true;
+  if (expr.operation == HLIL_VAR || expr.operation == HLIL_VAR_SSA) {
+    if (auto fn = expr.function->GetFunction()) {
+      const Variable var = (expr.operation == HLIL_VAR) ? expr.GetVariable<HLIL_VAR>()
+                                                        : expr.GetSSAVariable<HLIL_VAR_SSA>().var;
+      if (auto vt = fn->GetVariableType(var).GetValue(); vt && type_has_name(vt, expected)) return true;
+    }
+  }
+  return false;
 }
 
 bool parent_context_matches(const HighLevelILInstruction& instr, const char* expected) {
-  if (!instr.function) return false;
+  if (!instr.function || !instr.HasParent()) return false;
   const auto parent = instr.GetParent();
   if (parent.exprIndex == instr.exprIndex) return false;
 
@@ -52,6 +100,10 @@ bool parent_context_matches(const HighLevelILInstruction& instr, const char* exp
       const auto dest = parent.GetDestExpr<HLIL_ASSIGN>();
       return dest.exprIndex != instr.exprIndex && expr_has_type_name(dest, expected);
     }
+    case HLIL_ASSIGN_MEM_SSA: {
+      const auto dest = parent.GetDestExpr<HLIL_ASSIGN_MEM_SSA>();
+      return dest.exprIndex != instr.exprIndex && expr_has_type_name(dest, expected);
+    }
     case HLIL_VAR_INIT: {
       const auto var = parent.GetDestVariable<HLIL_VAR_INIT>();
       auto fn = instr.function->GetFunction();
@@ -59,11 +111,44 @@ bool parent_context_matches(const HighLevelILInstruction& instr, const char* exp
       auto vt = fn->GetVariableType(var).GetValue();
       return vt && type_has_name(vt, expected);
     }
+    case HLIL_VAR_INIT_SSA: {
+      const auto sv = parent.GetDestSSAVariable<HLIL_VAR_INIT_SSA>();
+      auto fn = instr.function->GetFunction();
+      if (!fn) return false;
+      auto vt = fn->GetVariableType(sv.var).GetValue();
+      return vt && type_has_name(vt, expected);
+    }
     case HLIL_RET: {
       auto fn = instr.function->GetFunction();
       if (!fn) return false;
       auto rt = fn->GetReturnType().GetValue();
       return rt && type_has_name(rt, expected);
+    }
+    case HLIL_CASE: {
+      if (!parent.HasParent()) return false;
+      const auto sw = parent.GetParent();
+      if (sw.operation != HLIL_SWITCH) return false;
+      return expr_has_type_name(sw.GetConditionExpr<HLIL_SWITCH>(), expected);
+    }
+    case HLIL_CALL:
+    case HLIL_CALL_SSA:
+    case HLIL_TAILCALL: {
+      auto fty = resolve_callee_func_type(parent);
+      if (!fty) return false;
+      const auto params = fty->GetParameters();
+      const auto args = parent.GetParameterExprs();
+      size_t idx = 0;
+      for (const auto& arg : args) {
+        if (arg.exprIndex == instr.exprIndex) {
+          if (idx < params.size()) {
+            auto pt = params[idx].type.GetValue();
+            return pt && type_has_name(pt, expected);
+          }
+          return false;
+        }
+        ++idx;
+      }
+      return false;
     }
     default:
       return false;
@@ -113,7 +198,8 @@ class Ps2VifCodeRenderer final : public ConstantRenderer {
   bool IsValidForType(HighLevelILFunction* func, Type* type) override {
     if (!is_ps2_hlil_func(func) || !type) return false;
     if (type_has_name(type, "Ps2VifCode")) return true;
-    return type->GetClass() == IntegerTypeClass && type->GetWidth() == 4;
+    const size_t w = type->GetWidth();
+    return type->GetClass() == IntegerTypeClass && (w == 4 || w == 8);
   }
 
   bool RenderConstant(const HighLevelILInstruction& instr, Type* type, int64_t val,
@@ -296,8 +382,9 @@ class IopModHeaderDataRenderer final : public DataRenderer {
   std::vector<DisassemblyTextLine> GetLinesForData(
       BinaryView* data, uint64_t addr, Type*, const std::vector<InstructionTextToken>& prefix,
       size_t, std::vector<std::pair<Type*, size_t>>&, const std::string&) override {
-    uint8_t b[0x3A];
-    if (!data || data->Read(b, addr, sizeof(b)) < 28) return {};
+    uint8_t b[0x3A] = {};
+    const size_t n = data ? data->Read(b, addr, sizeof(b)) : 0;
+    if (n < 28) return {};
 
     const uint32_t entry = loader::rd_u32_le(b + 4);
     const uint32_t gp = loader::rd_u32_le(b + 8);
@@ -305,9 +392,10 @@ class IopModHeaderDataRenderer final : public DataRenderer {
     const uint32_t dsz = loader::rd_u32_le(b + 16);
     const uint32_t bsz = loader::rd_u32_le(b + 20);
     const uint16_t ver = loader::rd_u16_le(b + 24);
-    const void* nul = std::memchr(b + 26, '\0', 32);
+    const size_t name_max = std::min<size_t>(32, n - 26);
+    const void* nul = std::memchr(b + 26, '\0', name_max);
     const std::string name(reinterpret_cast<const char*>(b + 26),
-                           nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - (b + 26)) : 32u);
+                           nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - (b + 26)) : name_max);
 
     char tail[160];
     std::snprintf(tail, sizeof(tail), " v%u.%u entry=0x%x gp=0x%x text=0x%x data=0x%x bss=0x%x",
