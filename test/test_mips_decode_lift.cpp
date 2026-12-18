@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -622,4 +624,25 @@ TEST_CASE("MIPS lifting: clean branch temps, no-op block safety, sp lq/sq frame 
   }
   CHECK_MSG(vr_writes == 2, "expected 2 REG_VR writes (vrinit + vrnext), got " << vr_writes);
   CHECK_MSG(vr_reads == 3, "expected 3 REG_VR reads (vrnext input + lane store + vrget), got " << vr_reads);
+}
+
+TEST_CASE("MIPS and VU architectures register control/status registers as system registers") {
+  auto check_sys = [](const char* arch_name, std::initializer_list<const char*> expected_names) {
+    auto a = Architecture::GetByName(arch_name);
+    REQUIRE(a != nullptr);
+    const auto all = a->GetAllRegisters();
+    const auto sys = a->GetSystemRegisters();
+    for (uint32_t r : sys) {
+      CHECK(std::find(all.begin(), all.end(), r) != all.end());
+      CHECK(!a->GetRegisterName(r).empty());
+    }
+    for (const char* name : expected_names) {
+      const uint32_t id = a->GetRegisterByName(name);
+      CHECK(id != BN_INVALID_REGISTER);
+      CHECK(std::find(sys.begin(), sys.end(), id) != sys.end());
+    }
+  };
+  check_sys("ps2-r5900", {"$fcr0", "$fcr31", "$vstatus", "$vmac", "$vclip"});
+  check_sys("psp-allegrex", {"$fcr0", "$fcr31", "vfpu_spfx", "vfpu_tpfx", "vfpu_dpfx"});
+  check_sys("ps2-vu", {"status", "mac", "clip", "R", "top", "itop"});
 }

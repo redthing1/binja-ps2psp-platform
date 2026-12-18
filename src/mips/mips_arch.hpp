@@ -31,6 +31,7 @@ class MipsArchitecture final : public BinaryNinja::ArchitectureWithFunctionConte
   uint32_t GetStackPointerRegister() override { return REG_SP; }
   uint32_t GetLinkRegister() override { return REG_RA; }
   std::vector<uint32_t> GetGlobalRegisters() override;
+  std::vector<uint32_t> GetSystemRegisters() override;
 
   std::vector<uint32_t> GetFullWidthRegisters() override;
   std::vector<uint32_t> GetAllRegisters() override;

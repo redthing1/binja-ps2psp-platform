@@ -306,6 +306,7 @@ class IopModHeaderDataRenderer final : public DataRenderer {
 
 void register_ps2_renderers() {
   ConstantRenderer::Register(new Ps2VifCodeRenderer());
+  // BNRegisterTypeSpecificDataRenderer stores the raw pointer without AddRef; keep creator ref alive.
   DataRendererContainer::RegisterTypeSpecificDataRenderer(new Ps2DmaTagDataRenderer());
   DataRendererContainer::RegisterTypeSpecificDataRenderer(new Ps2GifTagDataRenderer());
   DataRendererContainer::RegisterTypeSpecificDataRenderer(new IopModHeaderDataRenderer());

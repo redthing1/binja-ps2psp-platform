@@ -171,6 +171,10 @@ std::vector<uint32_t> VuArchitecture::GetFullWidthRegisters() {
 
 std::vector<uint32_t> VuArchitecture::GetAllRegisters() { return GetFullWidthRegisters(); }
 
+std::vector<uint32_t> VuArchitecture::GetSystemRegisters() {
+  return {VU_REG_STATUS, VU_REG_MAC, VU_REG_CLIP, VU_REG_R, VU_REG_TOP, VU_REG_ITOP};
+}
+
 BNRegisterInfo VuArchitecture::GetRegisterInfo(uint32_t reg) {
   if ((reg >= VU_REG_VI_BASE && reg <= VU_REG_VI_LAST) || reg == VU_REG_STATUS || reg == VU_REG_MAC ||
       reg == VU_REG_TOP || reg == VU_REG_ITOP) {

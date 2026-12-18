@@ -22,6 +22,7 @@ class VuArchitecture : public BinaryNinja::ArchitectureWithFunctionContext<VuFnC
   uint32_t GetStackPointerRegister() override { return VU_REG_SP; }
   uint32_t GetLinkRegister() override { return vi_reg(15); }
   std::vector<uint32_t> GetGlobalRegisters() override { return {VU_REG_DATA_BASE}; }
+  std::vector<uint32_t> GetSystemRegisters() override;
   std::vector<uint32_t> GetFullWidthRegisters() override;
   std::vector<uint32_t> GetAllRegisters() override;
   BNRegisterInfo GetRegisterInfo(uint32_t reg) override;

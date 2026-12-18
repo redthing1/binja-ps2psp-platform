@@ -277,6 +277,20 @@ std::vector<uint32_t> MipsArchitecture::GetGlobalRegisters() {
   return {REG_GP};
 }
 
+std::vector<uint32_t> MipsArchitecture::GetSystemRegisters() {
+  std::vector<uint32_t> regs;
+  if (m_profile == MipsProfile::R5900) {
+    regs.push_back(REG_FCR0);
+    regs.push_back(REG_FCR31);
+    for (uint32_t c = REG_VSTATUS; c <= REG_VCMSAR1; ++c) regs.push_back(c);
+  } else if (m_profile == MipsProfile::Allegrex) {
+    regs.push_back(REG_FCR0);
+    regs.push_back(REG_FCR31);
+    for (uint32_t c = REG_VFPU_CTRL_BASE; c <= REG_VFPU_CTRL_LAST; ++c) regs.push_back(c);
+  }
+  return regs;
+}
+
 std::vector<uint32_t> MipsArchitecture::GetFullWidthRegisters() {
   std::vector<uint32_t> regs;
   regs.reserve(360);

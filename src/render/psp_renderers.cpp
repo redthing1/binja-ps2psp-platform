@@ -972,6 +972,7 @@ class SceModuleInfoDataRenderer final : public DataRenderer {
 void register_psp_renderers() {
   ConstantRenderer::Register(new SceResultRenderer());
   ConstantRenderer::Register(new PspGeCmdRenderer());
+  // BNRegisterTypeSpecificDataRenderer stores the raw pointer without AddRef; keep creator ref alive.
   DataRendererContainer::RegisterTypeSpecificDataRenderer(new SceModuleInfoDataRenderer());
 }
 
